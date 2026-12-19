@@ -1,0 +1,1049 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownLeft,
+  CheckCircle2,
+  Factory,
+  Package,
+  Plus,
+  ScanLine,
+  ShieldAlert,
+} from 'lucide-react';
+import type { AppDatabaseState, AppUser, ItemCatalog } from '../types/domain';
+import {
+  formatDateTimeAr,
+  formatNumber,
+  generateNextItemSku,
+  getBatchRouting,
+  hasPermission,
+  type AddManufacturingInput,
+  type AddPackagingInput,
+  type AddReceivingInput,
+} from '../services/dataService';
+import { CameraScannerModal } from './CameraScannerModal';
+import { RoutingTag } from './RoutingTag';
+import { SearchableItemSelect } from './SearchableItemSelect';
+import { parseScanCode } from '../utils/scanParser';
+
+interface StageFormProps {
+  stage: 'receiving' | 'manufacturing' | 'packaging';
+  state: AppDatabaseState;
+  currentUser: AppUser;
+  onReceivingSubmit: (input: AddReceivingInput) => { error?: string; message?: string };
+  onManufacturingSubmit: (input: AddManufacturingInput) => { error?: string; message?: string };
+  onPackagingSubmit: (input: AddPackagingInput) => { error?: string; message?: string };
+  onCreateItem: (item: Omit<ItemCatalog, 'id' | 'createdAt'>) => { error?: string; message?: string };
+  onOpenBatch: (batchId: string) => void;
+}
+
+const today = () => new Date().toISOString().slice(0, 10);
+const nextYear = () => {
+  const d = new Date();
+  d.setFullYear(d.getFullYear() + 1);
+  return d.toISOString().slice(0, 10);
+};
+
+export const StageFormsView: React.FC<StageFormProps> = ({
+  stage,
+  state,
+  currentUser,
+  onReceivingSubmit,
+  onManufacturingSubmit,
+  onPackagingSubmit,
+  onCreateItem,
+  onOpenBatch,
+}) => {
+  const perm =
+    stage === 'receiving'
+      ? 'create_receiving'
+      : stage === 'manufacturing'
+      ? 'create_manufacturing'
+      : 'create_packaging';
+  const allowed = hasPermission(currentUser, state.rolePermissions, perm);
+  const canCreateItem = hasPermission(currentUser, state.rolePermissions, 'create_item');
+
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [showNewItem, setShowNewItem] = useState(false);
+  const [scannerTarget, setScannerTarget] = useState<null | 'batch' | 'work_order'>(null);
+
+  const recQtyRef = useRef<HTMLInputElement | null>(null);
+  const mfgQtyRef = useRef<HTMLInputElement | null>(null);
+  const pkgQtyRef = useRef<HTMLInputElement | null>(null);
+
+  // New item state
+  const [newSku, setNewSku] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newCategory, setNewCategory] = useState('');
+  const [newUnit, setNewUnit] = useState<ItemCatalog['unit']>('كجم');
+  const [newShelfLife, setNewShelfLife] = useState('365');
+  const [newMinAlert, setNewMinAlert] = useState('0');
+
+  // Receiving state
+  const [recItemId, setRecItemId] = useState(state.items[0]?.id || '');
+  const [recBatchCode, setRecBatchCode] = useState('');
+  const [recQty, setRecQty] = useState('');
+  const [recSupplier, setRecSupplier] = useState('');
+  const [recLocation, setRecLocation] = useState('');
+  const [recRef, setRecRef] = useState('');
+  const [recShift, setRecShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('صباحية');
+  const [recProdDate, setRecProdDate] = useState(today());
+  const [recExpiryDate, setRecExpiryDate] = useState(nextYear());
+  const [recNotes, setRecNotes] = useState('');
+
+  // Manufacturing state
+  const mfgEligible = useMemo(
+    () => state.batches.filter((b) => b.status !== 'completed'),
+    [state.batches]
+  );
+  const [mfgBatchId, setMfgBatchId] = useState(mfgEligible[0]?.id || '');
+  const [mfgQty, setMfgQty] = useState('');
+  const [mfgLine, setMfgLine] = useState('');
+  const [mfgShift, setMfgShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('صباحية');
+  const [mfgNotes, setMfgNotes] = useState('');
+
+  // Packaging state
+  const pkgEligible = useMemo(
+    () => state.batches.filter((b) => b.manufacturedQty > 0 && b.manufacturedQty > b.packagedQty && b.status !== 'on_hold'),
+    [state.batches]
+  );
+  const [pkgBatchId, setPkgBatchId] = useState(pkgEligible[0]?.id || '');
+  const [pkgWoCode, setPkgWoCode] = useState(state.workOrders.find((w) => w.status !== 'completed')?.orderCode || '');
+  const [pkgQty, setPkgQty] = useState('');
+  const [pkgLine, setPkgLine] = useState('خط التعبئة الآلي 1');
+  const [pkgShift, setPkgShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('مسائية');
+  const [pkgNotes, setPkgNotes] = useState('');
+
+  const effectiveRecItemId = state.items.some((i) => i.id === recItemId)
+    ? recItemId
+    : state.items[0]?.id || '';
+  const effectiveMfgBatchId = mfgEligible.some((b) => b.id === mfgBatchId)
+    ? mfgBatchId
+    : mfgEligible[0]?.id || '';
+  const effectivePkgBatchId = pkgEligible.some((b) => b.id === pkgBatchId)
+    ? pkgBatchId
+    : pkgEligible[0]?.id || '';
+
+  const selectedMfgBatch = state.batches.find((b) => b.id === effectiveMfgBatchId);
+  const selectedMfgItem = state.items.find((i) => i.id === selectedMfgBatch?.itemId);
+
+  const selectedPkgBatch = state.batches.find((b) => b.id === effectivePkgBatchId);
+  const selectedPkgItem = state.items.find((i) => i.id === selectedPkgBatch?.itemId);
+  const availablePkgQty = selectedPkgBatch
+    ? Math.max(0, Number((selectedPkgBatch.manufacturedQty - selectedPkgBatch.packagedQty).toFixed(2)))
+    : 0;
+
+  const recentStageMovements = state.movements.filter((m) => m.stage === stage).slice(0, 10);
+
+  const handleRecSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = onReceivingSubmit({
+      itemId: effectiveRecItemId,
+      batchCode: recBatchCode,
+      quantity: Number(recQty),
+      supplier: recSupplier,
+      warehouseLocation: recLocation,
+      referenceNo: recRef,
+      shift: recShift,
+      productionDate: recProdDate,
+      expiryDate: recExpiryDate,
+      notes: recNotes,
+    });
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error });
+    } else {
+      setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
+      setRecQty('');
+      setRecRef('');
+      setRecNotes('');
+      setRecBatchCode('');
+    }
+  };
+
+  const handleMfgSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = onManufacturingSubmit({
+      batchId: effectiveMfgBatchId,
+      quantity: Number(mfgQty),
+      lineName: mfgLine,
+      shift: mfgShift,
+      notes: mfgNotes,
+    });
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error });
+    } else {
+      setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
+      setMfgQty('');
+      setMfgNotes('');
+    }
+  };
+
+  const handlePkgSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = onPackagingSubmit({
+      batchId: effectivePkgBatchId,
+      workOrderCode: pkgWoCode,
+      quantity: Number(pkgQty),
+      lineName: pkgLine,
+      shift: pkgShift,
+      notes: pkgNotes,
+    });
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error });
+    } else {
+      setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
+      setPkgQty('');
+      setPkgNotes('');
+    }
+  };
+
+  const handleNewItemSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const resolvedSku = newSku.trim().toUpperCase() || generateNextItemSku(state.items);
+    const res = onCreateItem({
+      sku: resolvedSku,
+      name: newName,
+      category: newCategory,
+      unit: newUnit,
+      shelfLifeDays: Number(newShelfLife) || 365,
+      minAlertQty: Number(newMinAlert) || 0,
+    });
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error });
+    } else {
+      setFeedback({ type: 'ok', text: res.message || `تم إضافة الصنف بكود ${resolvedSku}.` });
+      setNewSku('');
+      setNewName('');
+      setShowNewItem(false);
+    }
+  };
+
+  const handleCameraScan = (decodedText: string) => {
+    const parsed = parseScanCode(decodedText);
+    const target = scannerTarget || 'batch';
+    setScannerTarget(null);
+
+    if (stage === 'receiving') {
+      const filled: string[] = [];
+      if (parsed.batchCode) {
+        setRecBatchCode(parsed.batchCode);
+        filled.push(`الباتش ${parsed.batchCode}`);
+      }
+      if (parsed.sku) {
+        const matchedItem = state.items.find((i) => i.sku.toUpperCase() === parsed.sku);
+        if (matchedItem) {
+          setRecItemId(matchedItem.id);
+          filled.push(`الصنف ${matchedItem.name}`);
+        }
+      }
+      if (parsed.quantity) {
+        setRecQty(String(parsed.quantity));
+        filled.push(`الكمية ${parsed.quantity}`);
+      }
+      if (parsed.supplier) setRecSupplier(parsed.supplier);
+      if (parsed.referenceNo) setRecRef(parsed.referenceNo);
+      if (parsed.productionDate) setRecProdDate(parsed.productionDate);
+      if (parsed.expiryDate) setRecExpiryDate(parsed.expiryDate);
+
+      if (filled.length === 0) {
+        setRecBatchCode(parsed.raw.trim().toUpperCase());
+        filled.push(`الباتش ${parsed.raw.trim().toUpperCase()}`);
+      }
+      setFeedback({ type: 'ok', text: `تمت قراءة الملصق وتعبئة البيانات تلقائياً: ${filled.join(' · ')}.` });
+      window.setTimeout(() => recQtyRef.current?.focus(), 120);
+      return;
+    }
+
+    if (stage === 'manufacturing') {
+      const code = (parsed.batchCode || parsed.raw).trim().toUpperCase();
+      const matched = state.batches.find((b) => b.batchCode.toUpperCase() === code);
+      if (!matched) {
+        setFeedback({ type: 'err', text: `لم يتم العثور على الباتش (${code}) في سجل الاستلام.` });
+        return;
+      }
+      if (matched.status === 'on_hold') {
+        setFeedback({ type: 'err', text: `تنبيه: الباتش ${matched.batchCode} موقوف للجودة ولا يمكن التصنيع عليه حالياً.` });
+        return;
+      }
+      if (matched.status === 'completed') {
+        setFeedback({ type: 'err', text: `الباتش ${matched.batchCode} مكتمل الصرف بالفعل.` });
+        return;
+      }
+      setMfgBatchId(matched.id);
+      if (parsed.quantity) setMfgQty(String(parsed.quantity));
+      const it = state.items.find((i) => i.id === matched.itemId);
+      setFeedback({
+        type: 'ok',
+        text: `تم اختيار الباتش ${matched.batchCode} (${it?.name || ''}) تلقائياً — المستلم: ${formatNumber(matched.receivedQty)} ${it?.unit || ''}.`,
+      });
+      window.setTimeout(() => mfgQtyRef.current?.focus(), 120);
+      return;
+    }
+
+    // Packaging stage
+    if (target === 'work_order' || (parsed.workOrderCode && !parsed.batchCode)) {
+      const wo = (parsed.workOrderCode || parsed.raw).trim().toUpperCase();
+      setPkgWoCode(wo);
+      setFeedback({ type: 'ok', text: `تم ربط أمر الشغل ${wo} تلقائياً.` });
+      window.setTimeout(() => pkgQtyRef.current?.focus(), 120);
+      return;
+    }
+
+    const code = (parsed.batchCode || parsed.raw).trim().toUpperCase();
+    const matched = state.batches.find((b) => b.batchCode.toUpperCase() === code);
+    if (!matched) {
+      if (parsed.workOrderCode) {
+        setPkgWoCode(parsed.workOrderCode);
+        setFeedback({ type: 'ok', text: `تم ربط أمر الشغل ${parsed.workOrderCode} تلقائياً.` });
+        return;
+      }
+      setFeedback({ type: 'err', text: `لم يتم العثور على الباتش (${code}).` });
+      return;
+    }
+    if (matched.status === 'on_hold') {
+      setFeedback({ type: 'err', text: `محظور أمنياً: الباتش ${matched.batchCode} موقوف للجودة.` });
+      return;
+    }
+    if (matched.manufacturedQty <= 0) {
+      setFeedback({ type: 'err', text: `الباتش ${matched.batchCode} لم يتم تصنيعه بعد ولا يمكن صرفه.` });
+      return;
+    }
+    const avail = matched.manufacturedQty - matched.packagedQty;
+    if (avail <= 0) {
+      setFeedback({ type: 'err', text: `الرصيد المتاح للباتش ${matched.batchCode} صفر (مكتمل الصرف).` });
+      return;
+    }
+    setPkgBatchId(matched.id);
+    if (parsed.workOrderCode) setPkgWoCode(parsed.workOrderCode);
+    if (parsed.quantity && parsed.quantity <= avail) setPkgQty(String(parsed.quantity));
+    const it = state.items.find((i) => i.id === matched.itemId);
+    setFeedback({
+      type: 'ok',
+      text: `تم اختيار الباتش ${matched.batchCode} (${it?.name || ''}) — متاح للصرف: ${formatNumber(avail)} ${it?.unit || ''}.`,
+    });
+    window.setTimeout(() => pkgQtyRef.current?.focus(), 120);
+  };
+
+  const meta = {
+    receiving: {
+      title: 'مرحلة الاستلام — مهندس الاستلام',
+      subtitle: 'إدخال كميات الباتشات المستلمة من الموردين وتخصيص موقع التخزين وتاريخ الصلاحية.',
+      icon: ArrowDownLeft,
+      logTitle: 'سجل الاستلامات الأخيرة',
+    },
+    manufacturing: {
+      title: 'مرحلة التصنيع — مهندس التصنيع',
+      subtitle: 'تسجيل الكميات المصنعة فعلياً لكل باتش مع احتساب الفاقد ونسبة التحويل تلقائياً.',
+      icon: Factory,
+      logTitle: 'سجل الإنتاج والتصنيع الأخير',
+    },
+    packaging: {
+      title: 'مرحلة التعبئة والصرف — مهندس التعبئة',
+      subtitle: 'صرف الكميات من الباتشات المصنعة وربطها بأمر الشغل مع منع تجاوز الرصيد المتاح.',
+      icon: Package,
+      logTitle: 'سجل الصرف والتعبئة الأخير',
+    },
+  }[stage];
+
+  const StageIcon = meta.icon;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <div className="flex items-center gap-2 text-xs font-medium text-[#0F766E] dark:text-teal-400">
+            <StageIcon className="h-4 w-4" />
+            <span>إدخال بيانات المرحلة</span>
+          </div>
+          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            {meta.title}
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">{meta.subtitle}</p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {allowed && (
+            <button
+              type="button"
+              onClick={() => setScannerTarget('batch')}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#115E59] whitespace-nowrap shrink-0"
+            >
+              <ScanLine className="h-4 w-4" />
+              <span>مسح الملصق بالكاميرا</span>
+            </button>
+          )}
+          {stage === 'receiving' && canCreateItem && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowNewItem((s) => {
+                  const next = !s;
+                  if (next) setNewSku(generateNextItemSku(state.items));
+                  return next;
+                });
+              }}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-4 w-4" />
+              <span>تعريف صنف جديد</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          role={feedback.type === 'err' ? 'alert' : 'status'}
+          className={`flex items-center gap-2.5 rounded-lg border px-4 py-3 text-sm font-medium ${
+            feedback.type === 'ok'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-200'
+              : 'border-red-200 bg-red-50 text-red-900 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-200'
+          }`}
+        >
+          {feedback.type === 'ok' ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+          ) : (
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+          )}
+          <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {showNewItem && stage === 'receiving' && canCreateItem && (
+        <form
+          onSubmit={handleNewItemSubmit}
+          className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+        >
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+            إضافة صنف جديد إلى دليل الأصناف
+          </h2>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  رمز الصنف (تلقائي)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setNewSku(generateNextItemSku(state.items))}
+                  className="text-[11px] font-semibold text-[#0F766E] hover:underline dark:text-teal-400"
+                >
+                  توليد جديد
+                </button>
+              </div>
+              <input
+                dir="ltr"
+                value={newSku}
+                onChange={(e) => setNewSku(e.target.value)}
+                placeholder={generateNextItemSku(state.items)}
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-left font-mono text-sm text-slate-900 focus:border-[#0F766E] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:focus:bg-slate-950"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">اسم الصنف</label>
+              <input
+                required
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="أدخل اسم الصنف"
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">الفئة</label>
+              <input
+                value={newCategory}
+                onChange={(e) => setNewCategory(e.target.value)}
+                placeholder="مثال: مواد خام"
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">وحدة القياس</label>
+              <select
+                value={newUnit}
+                onChange={(e) => setNewUnit(e.target.value as ItemCatalog['unit'])}
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              >
+                <option value="كجم">كجم</option>
+                <option value="لتر">لتر</option>
+                <option value="وحدة">وحدة</option>
+                <option value="كرتونة">كرتونة</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">مدة الصلاحية (يوم)</label>
+              <input
+                type="number"
+                min="1"
+                value={newShelfLife}
+                onChange={(e) => setNewShelfLife(e.target.value)}
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">حد التنبيه الأدنى</label>
+              <input
+                type="number"
+                min="0"
+                value={newMinAlert}
+                onChange={(e) => setNewMinAlert(e.target.value)}
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+            </div>
+          </div>
+          <div className="mt-4 flex items-center gap-2">
+            <button
+              type="submit"
+              className="min-h-[42px] rounded-lg bg-[#0F766E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#115E59]"
+            >
+              حفظ الصنف
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowNewItem(false)}
+              className="min-h-[42px] rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+            >
+              إلغاء
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="grid gap-6 lg:grid-cols-12 items-start">
+        {/* Form Card */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5 lg:col-span-5 dark:border-slate-800 dark:bg-slate-900">
+          {!allowed ? (
+            <div className="flex flex-col items-center justify-center py-10 text-center">
+              <ShieldAlert className="h-8 w-8 text-amber-600 dark:text-amber-400" />
+              <h3 className="mt-3 text-sm font-semibold text-slate-900 dark:text-white">
+                صلاحية الإدخال مقيدة لدورك الحالي
+              </h3>
+              <p className="mt-1 max-w-xs text-xs leading-5 text-slate-500 dark:text-slate-400">
+                يمكنك الاطلاع على السجلات أدناه للمتابعة، بينما يقتصر إدخال البيانات في هذه المرحلة على المهندس المختص أو من يملك الصلاحية من مدير النظام.
+              </p>
+            </div>
+          ) : stage === 'receiving' ? (
+            <form onSubmit={handleRecSubmit} className="space-y-4">
+              <div>
+                <label htmlFor="rec-item-search" className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  الصنف (اكتب الاسم أو الكود للبحث)
+                </label>
+                <SearchableItemSelect
+                  id="rec-item-search"
+                  required
+                  items={state.items}
+                  value={effectiveRecItemId}
+                  onChange={setRecItemId}
+                  placeholder="ابحث باسم الصنف أو الكود..."
+                />
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">رقم الباتش</label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      required
+                      dir="ltr"
+                      value={recBatchCode}
+                      onChange={(e) => setRecBatchCode(e.target.value)}
+                      placeholder="BT-001"
+                      className="min-h-[44px] min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 text-left font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setScannerTarget('batch')}
+                      title="مسح باركود الباتش"
+                      aria-label="مسح باركود الباتش"
+                      className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0F766E] hover:border-[#0F766E] hover:bg-teal-50 dark:border-slate-700 dark:bg-slate-800 dark:text-teal-400"
+                    >
+                      <ScanLine className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    الكمية المستلمة ({state.items.find((i) => i.id === effectiveRecItemId)?.unit || 'وحدة'})
+                  </label>
+                  <input
+                    ref={recQtyRef}
+                    required
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={recQty}
+                    onChange={(e) => setRecQty(e.target.value)}
+                    placeholder="0.00"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">المورد</label>
+                  <input
+                    required
+                    value={recSupplier}
+                    onChange={(e) => setRecSupplier(e.target.value)}
+                    placeholder="اسم المورد أو المزرعة"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">رقم سند الاستلام</label>
+                  <input
+                    dir="ltr"
+                    value={recRef}
+                    onChange={(e) => setRecRef(e.target.value)}
+                    placeholder="رقم المستند"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-left font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">موقع التخزين</label>
+                  <input
+                    value={recLocation}
+                    onChange={(e) => setRecLocation(e.target.value)}
+                    placeholder="مثال: مستودع 1 · رف A"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">الوردية</label>
+                  <select
+                    value={recShift}
+                    onChange={(e) => setRecShift(e.target.value as 'صباحية' | 'مسائية' | 'ليلية')}
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  >
+                    <option value="صباحية">صباحية</option>
+                    <option value="مسائية">مسائية</option>
+                    <option value="ليلية">ليلية</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">تاريخ الإنتاج</label>
+                  <input
+                    type="date"
+                    value={recProdDate}
+                    onChange={(e) => setRecProdDate(e.target.value)}
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">تاريخ الانتهاء</label>
+                  <input
+                    type="date"
+                    value={recExpiryDate}
+                    onChange={(e) => setRecExpiryDate(e.target.value)}
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">ملاحظات الفحص الأولي</label>
+                <textarea
+                  rows={2}
+                  value={recNotes}
+                  onChange={(e) => setRecNotes(e.target.value)}
+                  placeholder="اختياري — حالة الشحنة أو رقم شهادة الجودة"
+                  className="w-full rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="min-h-[46px] w-full rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#115E59]"
+              >
+                حفظ وإضافة الباتش المستلم
+              </button>
+            </form>
+          ) : stage === 'manufacturing' ? (
+            <form onSubmit={handleMfgSubmit} className="space-y-4">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">اختر الباتش والصنف</label>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    required
+                    value={effectiveMfgBatchId}
+                    onChange={(e) => setMfgBatchId(e.target.value)}
+                    className="min-h-[44px] min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  >
+                    {mfgEligible.length === 0 ? (
+                      <option value="">لا توجد باتشات مستلمة بانتظار التصنيع</option>
+                    ) : (
+                      mfgEligible.map((b) => {
+                        const it = state.items.find((i) => i.id === b.itemId);
+                        return (
+                          <option key={b.id} value={b.id} disabled={b.status === 'on_hold'}>
+                            {b.batchCode} [{getBatchRouting(b)}] — {it?.name} {b.status === 'on_hold' ? '(موقوف للجودة)' : ''}
+                          </option>
+                        );
+                      })
+                    )}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setScannerTarget('batch')}
+                    title="مسح باركود الباتش"
+                    aria-label="مسح باركود الباتش"
+                    className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0F766E] hover:border-[#0F766E] hover:bg-teal-50 dark:border-slate-700 dark:bg-slate-800 dark:text-teal-400"
+                  >
+                    <ScanLine className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              {selectedMfgBatch && (
+                <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-800/50">
+                  <div className="flex items-center justify-between border-b border-slate-200/70 pb-2 dark:border-slate-700/70">
+                    <span className="text-slate-500">التوجيه الحالي</span>
+                    <RoutingTag routing={selectedMfgBatch.routing} />
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <div className="text-slate-500">المستلم</div>
+                      <div className="mt-0.5 font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {formatNumber(selectedMfgBatch.receivedQty)} {selectedMfgItem?.unit}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500">المصنّع سابقاً</div>
+                      <div className="mt-0.5 font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
+                        {formatNumber(selectedMfgBatch.manufacturedQty)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500">الفارق بعد الإضافة</div>
+                      <div className="mt-0.5 font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {mfgQty
+                          ? formatNumber(
+                              selectedMfgBatch.manufacturedQty +
+                                Number(mfgQty) -
+                                selectedMfgBatch.receivedQty
+                            )
+                          : '—'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  الكمية المصنّعة المضافة ({selectedMfgItem?.unit || 'وحدة'})
+                </label>
+                <input
+                  ref={mfgQtyRef}
+                  required
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={mfgQty}
+                  onChange={(e) => setMfgQty(e.target.value)}
+                  placeholder="0.00"
+                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">خط التصنيع</label>
+                  <input
+                    required
+                    value={mfgLine}
+                    onChange={(e) => setMfgLine(e.target.value)}
+                    placeholder="اسم أو رقم خط التصنيع"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">الوردية</label>
+                  <select
+                    value={mfgShift}
+                    onChange={(e) => setMfgShift(e.target.value as 'صباحية' | 'مسائية' | 'ليلية')}
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  >
+                    <option value="صباحية">صباحية</option>
+                    <option value="مسائية">مسائية</option>
+                    <option value="ليلية">ليلية</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">ملاحظات التصنيع والفاقد</label>
+                <textarea
+                  rows={2}
+                  value={mfgNotes}
+                  onChange={(e) => setMfgNotes(e.target.value)}
+                  placeholder="اختياري — سبب أي فاقد أو ملاحظة تشغيلية"
+                  className="w-full rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="min-h-[46px] w-full rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#115E59]"
+              >
+                تسجيل الكمية المصنّعة
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handlePkgSubmit} className="space-y-4">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">اختر الباتش المتاح للتعبئة</label>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    required
+                    value={effectivePkgBatchId}
+                    onChange={(e) => setPkgBatchId(e.target.value)}
+                    className="min-h-[44px] min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  >
+                    {pkgEligible.length === 0 ? (
+                      <option value="">لا توجد باتشات جاهزة للتعبئة حالياً</option>
+                    ) : (
+                      pkgEligible.map((b) => {
+                        const it = state.items.find((i) => i.id === b.itemId);
+                        const avail = b.manufacturedQty - b.packagedQty;
+                        return (
+                          <option key={b.id} value={b.id}>
+                            {b.batchCode} [{getBatchRouting(b)}] — {it?.name} (متاح {formatNumber(avail)} {it?.unit})
+                          </option>
+                        );
+                      })
+                    )}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setScannerTarget('batch')}
+                    title="مسح باركود الباتش"
+                    aria-label="مسح باركود الباتش"
+                    className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0F766E] hover:border-[#0F766E] hover:bg-teal-50 dark:border-slate-700 dark:bg-slate-800 dark:text-teal-400"
+                  >
+                    <ScanLine className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              {selectedPkgBatch && (
+                <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-800/50">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-600 dark:text-slate-300">التوجيه الحالي</span>
+                    <RoutingTag routing={selectedPkgBatch.routing} />
+                  </div>
+                  <div className="flex items-center justify-between border-t border-slate-200/70 pt-2 dark:border-slate-700/70">
+                    <span className="text-slate-600 dark:text-slate-300">الحد الأقصى المتاح للصرف</span>
+                    <span className="font-mono text-sm font-semibold text-[#0F766E] tabular-nums dark:text-teal-400">
+                      {formatNumber(availablePkgQty)} {selectedPkgItem?.unit}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  ربط بأمر الشغل
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    required
+                    dir="ltr"
+                    list="open-work-orders"
+                    value={pkgWoCode}
+                    onChange={(e) => setPkgWoCode(e.target.value)}
+                    placeholder="WO-001"
+                    className="min-h-[44px] min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 text-left font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setScannerTarget('work_order')}
+                    title="مسح باركود أمر الشغل"
+                    aria-label="مسح باركود أمر الشغل"
+                    className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-[#0F766E] hover:border-[#0F766E] hover:bg-teal-50 dark:border-slate-700 dark:bg-slate-800 dark:text-teal-400"
+                  >
+                    <ScanLine className="h-4 w-4" />
+                  </button>
+                </div>
+                <datalist id="open-work-orders">
+                  {state.workOrders
+                    .filter((w) => w.status !== 'completed')
+                    .map((w) => (
+                      <option key={w.id} value={w.orderCode}>
+                        {w.customerOrLine}
+                      </option>
+                    ))}
+                </datalist>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  الكمية المنصرفة ({selectedPkgItem?.unit || 'وحدة'})
+                </label>
+                <input
+                  ref={pkgQtyRef}
+                  required
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={availablePkgQty || undefined}
+                  value={pkgQty}
+                  onChange={(e) => setPkgQty(e.target.value)}
+                  placeholder="0.00"
+                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">خط التعبئة</label>
+                  <input
+                    required
+                    value={pkgLine}
+                    onChange={(e) => setPkgLine(e.target.value)}
+                    placeholder="اسم أو رقم خط التعبئة"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">الوردية</label>
+                  <select
+                    value={pkgShift}
+                    onChange={(e) => setPkgShift(e.target.value as 'صباحية' | 'مسائية' | 'ليلية')}
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  >
+                    <option value="صباحية">صباحية</option>
+                    <option value="مسائية">مسائية</option>
+                    <option value="ليلية">ليلية</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">ملاحظات التعبئة</label>
+                <textarea
+                  rows={2}
+                  value={pkgNotes}
+                  onChange={(e) => setPkgNotes(e.target.value)}
+                  placeholder="اختياري — مقاس العبوة أو عدد الكراتين"
+                  className="w-full rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={pkgEligible.length === 0}
+                className="min-h-[46px] w-full rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#115E59] disabled:opacity-50"
+              >
+                اعتماد الصرف وربطه بأمر الشغل
+              </button>
+            </form>
+          )}
+        </section>
+
+        {/* Stage Ledger */}
+        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white lg:col-span-7 dark:border-slate-800 dark:bg-slate-900">
+          <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+              {meta.logTitle}
+            </h2>
+          </div>
+
+          {recentStageMovements.length === 0 ? (
+            <p className="p-8 text-center text-xs text-slate-500">لا توجد حركات مسجلة في هذه المرحلة بعد.</p>
+          ) : (
+            <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+              {recentStageMovements.map((mv) => {
+                const item = state.items.find((i) => i.id === mv.itemId);
+                const batch = state.batches.find((b) => b.id === mv.batchId);
+                return (
+                  <li key={mv.id}>
+                    <button
+                      type="button"
+                      onClick={() => onOpenBatch(mv.batchId)}
+                      className="flex min-h-[64px] w-full items-start justify-between gap-4 px-5 py-3.5 text-right transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+                          <span className="font-mono text-xs">{mv.batchCode}</span>
+                          <span className="text-slate-300 dark:text-slate-600">·</span>
+                          <RoutingTag routing={batch?.routing} className="text-[11px]" />
+                          <span className="text-slate-300 dark:text-slate-600">·</span>
+                          <span className="truncate">{item?.name || '—'}</span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                          <span>{mv.performedByName}</span>
+                          {mv.workOrderCode && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono font-medium text-[#0F766E] dark:text-teal-400">
+                                {mv.workOrderCode}
+                              </span>
+                            </>
+                          )}
+                          {mv.lineName && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{mv.lineName}</span>
+                            </>
+                          )}
+                          {mv.referenceNo && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono">{mv.referenceNo}</span>
+                            </>
+                          )}
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">{formatDateTimeAr(mv.createdAt)}</span>
+                        </div>
+                        {mv.notes && (
+                          <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">{mv.notes}</p>
+                        )}
+                      </div>
+
+                      <div className="shrink-0 text-left">
+                        <div className="font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-white">
+                          {formatNumber(mv.quantity)} {mv.unit}
+                        </div>
+                        {mv.shift && (
+                          <div className="text-[11px] text-slate-400">وردية {mv.shift}</div>
+                        )}
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      </div>
+
+      <CameraScannerModal
+        open={scannerTarget !== null}
+        title={
+          scannerTarget === 'work_order'
+            ? 'مسح باركود أمر الشغل'
+            : stage === 'receiving'
+            ? 'مسح ملصق الاستلام بالكاميرا'
+            : stage === 'manufacturing'
+            ? 'مسح باتش التصنيع'
+            : 'مسح باتش التعبئة'
+        }
+        subtitle={
+          scannerTarget === 'work_order'
+            ? 'وجّه الكاميرا نحو أمر الشغل لربطه تلقائياً بعملية الصرف.'
+            : 'يدعم قراءة جميع ملصقات الأصناف والباتشات مع التعبئة التلقائية.'
+        }
+        onScan={handleCameraScan}
+        onClose={() => setScannerTarget(null)}
+      />
+    </div>
+  );
+};

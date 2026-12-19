@@ -1,0 +1,1359 @@
+import { DEFAULT_ROLE_PERMISSIONS, INITIAL_SEED_DATA } from '../data/seed';
+import type {
+  AppDatabaseState,
+  AppUser,
+  AuditLogEntry,
+  AuditRoomRecord,
+  BatchRecord,
+  ItemCatalog,
+  PermissionKey,
+  StageMovement,
+  StopShipOrder,
+  UserRole,
+  WorkflowIssue,
+  WorkOrder,
+} from '../types/domain';
+
+const STORAGE_KEY = 'tracking_system_state_v2';
+const SESSION_KEY = 'tracking_system_session_v2';
+
+export function hasPermission(
+  user: AppUser | null,
+  rolePermissions: Record<UserRole, PermissionKey[]>,
+  permission: PermissionKey
+): boolean {
+  if (!user || !user.active) return false;
+  if (user.role === 'system_admin') return true;
+  return (rolePermissions[user.role] || []).includes(permission);
+}
+
+export function loadState(): AppDatabaseState {
+  try {
+    // Wipe legacy demo storage keys so users start with a completely clean system
+    localStorage.removeItem('bostana_batchtrack_state_v1');
+    localStorage.removeItem('bostana_batchtrack_session_user_id');
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return structuredClone(INITIAL_SEED_DATA);
+    const parsed = JSON.parse(raw) as AppDatabaseState;
+    if (!parsed || !Array.isArray(parsed.batches) || !Array.isArray(parsed.users)) {
+      return structuredClone(INITIAL_SEED_DATA);
+    }
+    return {
+      ...parsed,
+      rolePermissions: {
+        ...DEFAULT_ROLE_PERMISSIONS,
+        ...(parsed.rolePermissions || {}),
+      },
+    };
+  } catch {
+    return structuredClone(INITIAL_SEED_DATA);
+  }
+}
+
+export function saveState(state: AppDatabaseState): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota issues safely
+  }
+}
+
+export function resetState(): AppDatabaseState {
+  const fresh = structuredClone(INITIAL_SEED_DATA);
+  saveState(fresh);
+  return fresh;
+}
+
+export function loadSessionUserId(): string | null {
+  try {
+    return localStorage.getItem(SESSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function saveSessionUserId(userId: string | null): void {
+  try {
+    if (userId) {
+      localStorage.setItem(SESSION_KEY, userId);
+    } else {
+      localStorage.removeItem(SESSION_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function createId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function appendAudit(
+  state: AppDatabaseState,
+  actor: AppUser,
+  action: string,
+  entityType: AuditLogEntry['entityType'],
+  entityRef: string,
+  details: string
+): AuditLogEntry[] {
+  const entry: AuditLogEntry = {
+    id: createId('aud'),
+    actorId: actor.id,
+    actorName: actor.name,
+    actorRole: actor.role,
+    action,
+    entityType,
+    entityRef,
+    details,
+    createdAt: new Date().toISOString(),
+  };
+  return [entry, ...state.auditLogs].slice(0, 300);
+}
+
+export function exportCsvWithBom(filename: string, headers: string[], rows: (string | number)[][]): void {
+  const escapeCell = (value: string | number) => {
+    const str = String(value ?? '');
+    if (/[",\n]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  };
+  const csvContent =
+    '\uFEFF' +
+    [headers.map(escapeCell).join(','), ...rows.map((row) => row.map(escapeCell).join(','))].join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export const DEFAULT_ROUTING = 'WAITING';
+
+export function getBatchRouting(batch?: Pick<BatchRecord, 'routing'> | null): string {
+  const val = batch?.routing?.trim();
+  return val ? val : DEFAULT_ROUTING;
+}
+
+export function getUniqueRoutings(batches: BatchRecord[]): string[] {
+  const set = new Set<string>();
+  for (const b of batches) {
+    const r = getBatchRouting(b);
+    if (r !== DEFAULT_ROUTING) set.add(r);
+  }
+  return [DEFAULT_ROUTING, ...Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'))];
+}
+
+export function updateBatchesRouting(
+  state: AppDatabaseState,
+  actor: AppUser,
+  batchIds: string[],
+  rawRouting: string,
+  note?: string
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'manage_batch_routing')) {
+    return { nextState: state, error: 'ليس لديك صلاحية توجيه الباتشات.' };
+  }
+  if (batchIds.length === 0) {
+    return { nextState: state, error: 'يرجى تحديد باتش واحد على الأقل.' };
+  }
+  const cleaned = rawRouting.trim();
+  const isWaiting = !cleaned || cleaned.toUpperCase() === DEFAULT_ROUTING;
+  const normalizedRouting = isWaiting ? undefined : cleaned;
+  const displayRouting = isWaiting ? DEFAULT_ROUTING : cleaned;
+  const cleanNote = note?.trim() || undefined;
+  const now = new Date().toISOString();
+
+  const targetSet = new Set(batchIds);
+  const changedBatches = state.batches.filter((b) => targetSet.has(b.id));
+  if (changedBatches.length === 0) {
+    return { nextState: state, error: 'لم يتم العثور على الباتشات المحددة.' };
+  }
+
+  const updatedBatches = state.batches.map((b) => {
+    if (!targetSet.has(b.id)) return b;
+    return {
+      ...b,
+      routing: normalizedRouting,
+      routingNote: cleanNote !== undefined ? cleanNote : b.routingNote,
+      routingUpdatedAt: now,
+      routingUpdatedByName: actor.name,
+      updatedAt: now,
+    };
+  });
+
+  const refs = changedBatches.map((b) => b.batchCode).join(', ');
+  const summary =
+    changedBatches.length === 1
+      ? `تغيير توجيه الباتش ${changedBatches[0].batchCode} من ${getBatchRouting(changedBatches[0])} إلى ${displayRouting}${cleanNote ? ` — ملاحظة: ${cleanNote}` : ''}.`
+      : `تعيين التوجيه (${displayRouting}) لعدد ${changedBatches.length} باتش: ${refs}${cleanNote ? ` — ملاحظة: ${cleanNote}` : ''}.`;
+
+  return {
+    nextState: {
+      ...state,
+      batches: updatedBatches,
+      auditLogs: appendAudit(
+        state,
+        actor,
+        changedBatches.length === 1 ? 'تعديل توجيه باتش' : 'توجيه مجموعة باتشات',
+        'batch',
+        changedBatches.length === 1 ? changedBatches[0].batchCode : `${changedBatches.length} باتش`,
+        summary
+      ),
+    },
+    message:
+      changedBatches.length === 1
+        ? `تم تحديث توجيه الباتش ${changedBatches[0].batchCode} إلى ${displayRouting}.`
+        : `تم تحديث توجيه ${changedBatches.length} باتش إلى ${displayRouting}.`,
+  };
+}
+
+export function computeBatchBalance(batch: Pick<BatchRecord, 'receivedQty' | 'manufacturedQty' | 'packagedQty'>): number {
+  const base = batch.manufacturedQty > 0 ? batch.manufacturedQty : batch.receivedQty;
+  return Math.max(0, Number((base - batch.packagedQty).toFixed(2)));
+}
+
+export function formatNumber(value: number): string {
+  return new Intl.NumberFormat('en-US', {
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+export function formatDateAr(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat('ar-SA', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  }).format(d);
+}
+
+export function formatDateTimeAr(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat('ar-SA', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(d);
+}
+
+export function getDaysUntil(dateStr: string): number {
+  const target = new Date(dateStr).getTime();
+  const now = new Date().setHours(0, 0, 0, 0);
+  return Math.ceil((target - now) / (1000 * 60 * 60 * 24));
+}
+
+export interface AddReceivingInput {
+  itemId: string;
+  batchCode: string;
+  quantity: number;
+  supplier: string;
+  warehouseLocation: string;
+  referenceNo?: string;
+  shift: 'صباحية' | 'مسائية' | 'ليلية';
+  productionDate: string;
+  expiryDate: string;
+  notes?: string;
+}
+
+export interface AddManufacturingInput {
+  batchId: string;
+  quantity: number;
+  lineName: string;
+  shift: 'صباحية' | 'مسائية' | 'ليلية';
+  notes?: string;
+}
+
+export interface AddPackagingInput {
+  batchId: string;
+  workOrderCode: string;
+  quantity: number;
+  lineName: string;
+  shift: 'صباحية' | 'مسائية' | 'ليلية';
+  notes?: string;
+}
+
+export interface ServiceResult {
+  nextState: AppDatabaseState;
+  error?: string;
+  message?: string;
+}
+
+export function recordReceiving(
+  state: AppDatabaseState,
+  actor: AppUser,
+  input: AddReceivingInput
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'create_receiving')) {
+    return { nextState: state, error: 'ليس لديك صلاحية تسجيل الاستلام.' };
+  }
+  const item = state.items.find((i) => i.id === input.itemId);
+  if (!item) return { nextState: state, error: 'الصنف المختار غير موجود.' };
+  if (input.quantity <= 0) return { nextState: state, error: 'يجب أن تكون الكمية المستلمة أكبر من صفر.' };
+  const cleanCode = input.batchCode.trim().toUpperCase();
+  if (!cleanCode) return { nextState: state, error: 'يرجى إدخال رقم الباتش.' };
+
+  const existing = state.batches.find((b) => b.batchCode.toUpperCase() === cleanCode);
+  const now = new Date().toISOString();
+
+  let updatedBatches: BatchRecord[];
+  let batchId: string;
+
+  if (existing) {
+    if (existing.itemId !== input.itemId) {
+      return { nextState: state, error: 'رقم الباتش مستخدم بالفعل لصنف آخر.' };
+    }
+    batchId = existing.id;
+    const newRec = Number((existing.receivedQty + input.quantity).toFixed(2));
+    updatedBatches = state.batches.map((b) =>
+      b.id === existing.id
+        ? {
+            ...b,
+            receivedQty: newRec,
+            remainingQty: computeBatchBalance({ ...b, receivedQty: newRec }),
+            warehouseLocation: input.warehouseLocation.trim() || b.warehouseLocation,
+            updatedAt: now,
+          }
+        : b
+    );
+  } else {
+    batchId = createId('bth');
+    const newBatch: BatchRecord = {
+      id: batchId,
+      batchCode: cleanCode,
+      itemId: input.itemId,
+      supplier: input.supplier.trim() || 'مورد معتمد',
+      warehouseLocation: input.warehouseLocation.trim() || 'منطقة الاستلام الرئيسية',
+      receivedQty: input.quantity,
+      manufacturedQty: 0,
+      packagedQty: 0,
+      remainingQty: input.quantity,
+      status: 'received',
+      productionDate: input.productionDate,
+      expiryDate: input.expiryDate,
+      createdAt: now,
+      updatedAt: now,
+    };
+    updatedBatches = [newBatch, ...state.batches];
+  }
+
+  const movement: StageMovement = {
+    id: createId('mv'),
+    batchId,
+    batchCode: cleanCode,
+    itemId: item.id,
+    stage: 'receiving',
+    quantity: input.quantity,
+    unit: item.unit,
+    referenceNo: input.referenceNo?.trim() || undefined,
+    shift: input.shift,
+    notes: input.notes?.trim() || undefined,
+    performedById: actor.id,
+    performedByName: actor.name,
+    performedByRole: actor.role,
+    createdAt: now,
+  };
+
+  const nextState: AppDatabaseState = {
+    ...state,
+    batches: updatedBatches,
+    movements: [movement, ...state.movements],
+    auditLogs: appendAudit(
+      state,
+      actor,
+      existing ? 'إضافة كمية مستلمة لباتش قائم' : 'تسجيل استلام باتش جديد',
+      'batch',
+      cleanCode,
+      `استلام ${formatNumber(input.quantity)} ${item.unit} من ${item.name} (${input.supplier || 'مورد معتمد'}).`
+    ),
+  };
+
+  return { nextState, message: `تم تسجيل استلام ${formatNumber(input.quantity)} ${item.unit} للباتش ${cleanCode}.` };
+}
+
+export function recordManufacturing(
+  state: AppDatabaseState,
+  actor: AppUser,
+  input: AddManufacturingInput
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'create_manufacturing')) {
+    return { nextState: state, error: 'ليس لديك صلاحية تسجيل التصنيع.' };
+  }
+  const batch = state.batches.find((b) => b.id === input.batchId);
+  if (!batch) return { nextState: state, error: 'الباتش المحدد غير موجود.' };
+  if (batch.status === 'on_hold') {
+    return { nextState: state, error: 'هذا الباتش موقوف للجودة ولا يمكن التصنيع عليه إلا بعد تحريره من المشرف العام.' };
+  }
+  const item = state.items.find((i) => i.id === batch.itemId);
+  if (!item) return { nextState: state, error: 'الصنف المرتبط غير موجود.' };
+  if (input.quantity <= 0) return { nextState: state, error: 'يجب أن تكون الكمية المصنعة أكبر من صفر.' };
+
+  const newManufactured = Number((batch.manufacturedQty + input.quantity).toFixed(2));
+  const variance = Number((newManufactured - batch.receivedQty).toFixed(2));
+  const now = new Date().toISOString();
+
+  const updatedBatches = state.batches.map((b) => {
+    if (b.id !== batch.id) return b;
+    const rem = computeBatchBalance({ ...b, manufacturedQty: newManufactured });
+    const status: BatchRecord['status'] =
+      b.packagedQty >= newManufactured && newManufactured > 0
+        ? 'completed'
+        : b.packagedQty > 0
+        ? 'packaging'
+        : 'manufacturing';
+    return {
+      ...b,
+      manufacturedQty: newManufactured,
+      remainingQty: rem,
+      status,
+      updatedAt: now,
+    };
+  });
+
+  const movement: StageMovement = {
+    id: createId('mv'),
+    batchId: batch.id,
+    batchCode: batch.batchCode,
+    itemId: item.id,
+    stage: 'manufacturing',
+    quantity: input.quantity,
+    unit: item.unit,
+    lineName: input.lineName.trim() || 'خط التصنيع الرئيسي',
+    shift: input.shift,
+    varianceQty: variance,
+    notes: input.notes?.trim() || undefined,
+    performedById: actor.id,
+    performedByName: actor.name,
+    performedByRole: actor.role,
+    createdAt: now,
+  };
+
+  // Auto-flag excessive yield variance (> 5% loss or > 2% overage) for Supervisor oversight
+  const varianceRatio = batch.receivedQty > 0 ? Math.abs(variance) / batch.receivedQty : 0;
+  let nextIssues = state.issues;
+  if (newManufactured > batch.receivedQty * 1.02 || (batch.receivedQty > 0 && newManufactured < batch.receivedQty * 0.9 && varianceRatio >= 0.1)) {
+    const autoIssue: WorkflowIssue = {
+      id: createId('iss'),
+      batchId: batch.id,
+      batchCode: batch.batchCode,
+      title:
+        newManufactured > batch.receivedQty
+          ? `تجاوز الكمية المصنعة عن المستلمة (${batch.batchCode})`
+          : `فارق تصنيع مرتفع في الباتش (${batch.batchCode})`,
+      description: `الكمية المستلمة: ${formatNumber(batch.receivedQty)} ${item.unit} · إجمالي المصنع: ${formatNumber(newManufactured)} ${item.unit}. يرجى مراجعة مهندس التصنيع.`,
+      severity: newManufactured > batch.receivedQty ? 'high' : 'medium',
+      status: 'open',
+      reportedByName: 'نظام الرقابة الآلي',
+      reportedByRole: 'general_supervisor',
+      createdAt: now,
+    };
+    nextIssues = [autoIssue, ...state.issues];
+  }
+
+  const nextState: AppDatabaseState = {
+    ...state,
+    batches: updatedBatches,
+    movements: [movement, ...state.movements],
+    issues: nextIssues,
+    auditLogs: appendAudit(
+      state,
+      actor,
+      'تسجيل كمية مصنعة',
+      'movement',
+      batch.batchCode,
+      `تصنيع ${formatNumber(input.quantity)} ${item.unit} من ${item.name} على ${input.lineName || 'خط التصنيع الرئيسي'}.`
+    ),
+  };
+
+  return { nextState, message: `تم تسجيل تصنيع ${formatNumber(input.quantity)} ${item.unit} للباتش ${batch.batchCode}.` };
+}
+
+export function recordPackaging(
+  state: AppDatabaseState,
+  actor: AppUser,
+  input: AddPackagingInput
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'create_packaging')) {
+    return { nextState: state, error: 'ليس لديك صلاحية صرف وتعبئة الباتشات.' };
+  }
+  const batch = state.batches.find((b) => b.id === input.batchId);
+  if (!batch) return { nextState: state, error: 'الباتش المحدد غير موجود.' };
+  if (batch.status === 'on_hold') {
+    return { nextState: state, error: 'محظور أمنياً: هذا الباتش موقوف للجودة حالياً.' };
+  }
+  if (batch.manufacturedQty <= 0) {
+    return { nextState: state, error: 'لا يمكن الصرف قبل تسجيل الكمية المصنعة من مهندس التصنيع.' };
+  }
+  const item = state.items.find((i) => i.id === batch.itemId);
+  if (!item) return { nextState: state, error: 'الصنف غير موجود.' };
+  if (input.quantity <= 0) return { nextState: state, error: 'يجب أن تكون الكمية المنصرفة أكبر من صفر.' };
+
+  const available = Number((batch.manufacturedQty - batch.packagedQty).toFixed(2));
+  if (input.quantity > available) {
+    return {
+      nextState: state,
+      error: `الكمية المطلوبة (${formatNumber(input.quantity)} ${item.unit}) تتجاوز الرصيد المتاح للتعبئة (${formatNumber(available)} ${item.unit}).`,
+    };
+  }
+
+  const woCode = input.workOrderCode.trim().toUpperCase();
+  if (!woCode) return { nextState: state, error: 'يجب ربط عملية الصرف برقم أمر الشغل.' };
+
+  const now = new Date().toISOString();
+  const newPackaged = Number((batch.packagedQty + input.quantity).toFixed(2));
+  const newRemaining = Number((batch.manufacturedQty - newPackaged).toFixed(2));
+
+  const updatedBatches = state.batches.map((b) =>
+    b.id === batch.id
+      ? {
+          ...b,
+          packagedQty: newPackaged,
+          remainingQty: newRemaining,
+          status: newRemaining <= 0 ? ('completed' as const) : ('packaging' as const),
+          updatedAt: now,
+        }
+      : b
+  );
+
+  // Update matching work order or auto-create if new code entered
+  const existingWo = state.workOrders.find((w) => w.orderCode.toUpperCase() === woCode);
+  let updatedWorkOrders: WorkOrder[];
+  if (existingWo) {
+    updatedWorkOrders = state.workOrders.map((w) => {
+      if (w.id !== existingWo.id) return w;
+      const fulfilled = Number((w.fulfilledQty + input.quantity).toFixed(2));
+      return {
+        ...w,
+        fulfilledQty: fulfilled,
+        status: fulfilled >= w.targetQty ? 'completed' : 'in_progress',
+      };
+    });
+  } else {
+    updatedWorkOrders = [
+      {
+        id: createId('wo'),
+        orderCode: woCode,
+        itemId: item.id,
+        targetQty: input.quantity,
+        fulfilledQty: input.quantity,
+        customerOrLine: input.lineName || 'خط التعبئة المباشر',
+        dueDate: now.slice(0, 10),
+        status: 'in_progress',
+        createdAt: now,
+      },
+      ...state.workOrders,
+    ];
+  }
+
+  const movement: StageMovement = {
+    id: createId('mv'),
+    batchId: batch.id,
+    batchCode: batch.batchCode,
+    itemId: item.id,
+    stage: 'packaging',
+    quantity: input.quantity,
+    unit: item.unit,
+    workOrderCode: woCode,
+    lineName: input.lineName.trim() || 'خط التعبئة الرئيسي',
+    shift: input.shift,
+    notes: input.notes?.trim() || undefined,
+    performedById: actor.id,
+    performedByName: actor.name,
+    performedByRole: actor.role,
+    createdAt: now,
+  };
+
+  const nextState: AppDatabaseState = {
+    ...state,
+    batches: updatedBatches,
+    workOrders: updatedWorkOrders,
+    movements: [movement, ...state.movements],
+    auditLogs: appendAudit(
+      state,
+      actor,
+      'صرف باتش وربط بأمر شغل',
+      'movement',
+      `${batch.batchCode} / ${woCode}`,
+      `صرف ${formatNumber(input.quantity)} ${item.unit} من ${item.name} لأمر الشغل ${woCode}. المتبقي: ${formatNumber(newRemaining)} ${item.unit}.`
+    ),
+  };
+
+  return {
+    nextState,
+    message: `تم صرف ${formatNumber(input.quantity)} ${item.unit} وربطها بأمر الشغل ${woCode}.`,
+  };
+}
+
+export function generateNextItemSku(items: ItemCatalog[], prefix = 'ITM'): string {
+  const cleanPrefix = prefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') || 'ITM';
+  const pattern = new RegExp(`^${cleanPrefix}-(\\d+)$`, 'i');
+  const existing = new Set(items.map((i) => i.sku.trim().toUpperCase()));
+
+  let maxNum = 0;
+  for (const item of items) {
+    const match = item.sku.trim().match(pattern);
+    if (match) {
+      const n = Number.parseInt(match[1], 10);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+
+  let nextNum = maxNum + 1;
+  let candidate = `${cleanPrefix}-${String(nextNum).padStart(3, '0')}`;
+  while (existing.has(candidate)) {
+    nextNum += 1;
+    candidate = `${cleanPrefix}-${String(nextNum).padStart(3, '0')}`;
+  }
+  return candidate;
+}
+
+export function createCatalogItem(
+  state: AppDatabaseState,
+  actor: AppUser,
+  item: Omit<ItemCatalog, 'id' | 'createdAt'>
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'create_item')) {
+    return { nextState: state, error: 'ليس لديك صلاحية إضافة أصناف جديدة.' };
+  }
+  if (!item.name.trim()) {
+    return { nextState: state, error: 'يرجى إدخال اسم الصنف.' };
+  }
+  const cleanSku = item.sku.trim().toUpperCase() || generateNextItemSku(state.items);
+  if (state.items.some((i) => i.sku.toUpperCase() === cleanSku)) {
+    return { nextState: state, error: 'رمز الصنف مسجل مسبقاً.' };
+  }
+  const newItem: ItemCatalog = {
+    ...item,
+    id: createId('itm'),
+    sku: cleanSku,
+    name: item.name.trim(),
+    createdAt: new Date().toISOString(),
+  };
+  return {
+    nextState: {
+      ...state,
+      items: [newItem, ...state.items],
+      auditLogs: appendAudit(state, actor, 'إضافة صنف جديد', 'item', cleanSku, `إضافة الصنف: ${newItem.name} (${newItem.unit}).`),
+    },
+    message: `تم إضافة الصنف ${newItem.name} بكود تلقائي ${cleanSku}.`,
+  };
+}
+
+export function formatCurrency(value: number): string {
+  return new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  }).format(Number.isFinite(value) ? value : 0);
+}
+
+export function getBatchValue(state: AppDatabaseState, batch: BatchRecord, basis: 'remaining' | 'received' = 'remaining'): number {
+  const item = state.items.find((i) => i.id === batch.itemId);
+  const unitCost = item?.unitCost ?? 0;
+  const qty = basis === 'remaining' ? batch.remainingQty : batch.receivedQty;
+  return Number((qty * unitCost).toFixed(2));
+}
+
+export function getBatchFreeQty(batch: BatchRecord): number {
+  const allocated = batch.allocatedQty ?? 0;
+  return Math.max(0, Number((batch.remainingQty - allocated).toFixed(2)));
+}
+
+export function getBatchWaitingDays(batch: BatchRecord): number {
+  if (getBatchRouting(batch) !== DEFAULT_ROUTING) return 0;
+  const ref = new Date(batch.routingUpdatedAt || batch.createdAt).getTime();
+  return Math.max(0, Math.floor((Date.now() - ref) / (1000 * 60 * 60 * 24)));
+}
+
+export function updateItemUnitCost(
+  state: AppDatabaseState,
+  actor: AppUser,
+  itemId: string,
+  unitCost: number
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'view_financial_impact')) {
+    return { nextState: state, error: 'ليس لديك صلاحية تعديل تكلفة الوحدة.' };
+  }
+  const item = state.items.find((i) => i.id === itemId);
+  if (!item) return { nextState: state, error: 'الصنف غير موجود.' };
+  const cleanCost = Math.max(0, Number(unitCost.toFixed(2)));
+  return {
+    nextState: {
+      ...state,
+      items: state.items.map((i) => (i.id === itemId ? { ...i, unitCost: cleanCost } : i)),
+      auditLogs: appendAudit(state, actor, 'تحديث تكلفة الوحدة', 'item', item.sku, `${item.name}: ${formatCurrency(cleanCost)} للوحدة`),
+    },
+    message: `تم تحديث التكلفة التقديرية للصنف ${item.name}.`,
+  };
+}
+
+export function allocateBatchToOrder(
+  state: AppDatabaseState,
+  actor: AppUser,
+  batchId: string,
+  qty: number,
+  workOrderCode: string
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'manage_allocations')) {
+    return { nextState: state, error: 'ليس لديك صلاحية حجز أرصدة الباتشات.' };
+  }
+  const batch = state.batches.find((b) => b.id === batchId);
+  if (!batch) return { nextState: state, error: 'الباتش غير موجود.' };
+  if (batch.stopShipActive || batch.status === 'on_hold') {
+    return { nextState: state, error: 'لا يمكن حجز باتش موقوف للجودة أو تحت قرار إيقاف شحن.' };
+  }
+  if (qty < 0) return { nextState: state, error: 'كمية الحجز غير صحيحة.' };
+  if (qty > batch.remainingQty) {
+    return { nextState: state, error: `كمية الحجز تتجاوز الرصيد المتبقي (${formatNumber(batch.remainingQty)}).` };
+  }
+  const cleanOrder = workOrderCode.trim().toUpperCase();
+  const nextVersion = (batch.docVersion ?? 1) + 1;
+  const now = new Date().toISOString();
+
+  return {
+    nextState: {
+      ...state,
+      batches: state.batches.map((b) =>
+        b.id === batchId
+          ? {
+              ...b,
+              allocatedQty: qty === 0 ? 0 : Number(qty.toFixed(2)),
+              allocationOrderCode: qty === 0 ? undefined : cleanOrder || undefined,
+              docVersion: nextVersion,
+              updatedAt: now,
+            }
+          : b
+      ),
+      auditLogs: appendAudit(
+        state,
+        actor,
+        qty === 0 ? 'فك حجز رصيد باتش' : 'حجز رصيد لطلبية',
+        'batch',
+        batch.batchCode,
+        qty === 0 ? 'تم تحرير كامل الرصيد المحجوز.' : `حجز ${formatNumber(qty)} لصالح ${cleanOrder || 'طلبية غير محددة'}.`
+      ),
+    },
+    message: qty === 0 ? 'تم فك الحجز بنجاح.' : `تم حجز ${formatNumber(qty)} من الباتش ${batch.batchCode}.`,
+  };
+}
+
+export function splitBatchRecord(
+  state: AppDatabaseState,
+  actor: AppUser,
+  sourceBatchId: string,
+  splitQty: number,
+  childSuffix: string,
+  childRouting: string,
+  reason: string
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'manage_batch_genealogy')) {
+    return { nextState: state, error: 'ليس لديك صلاحية تقسيم الباتشات.' };
+  }
+  const source = state.batches.find((b) => b.id === sourceBatchId);
+  if (!source) return { nextState: state, error: 'الباتش الأصلي غير موجود.' };
+  if (splitQty <= 0 || splitQty >= source.remainingQty) {
+    return {
+      nextState: state,
+      error: `يجب أن تكون الكمية المقسّمة أكبر من 0 وأقل من الرصيد المتبقي (${formatNumber(source.remainingQty)}).`,
+    };
+  }
+  const cleanSuffix = (childSuffix.trim() || 'B').toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  const childCode = `${source.batchCode}-${cleanSuffix}`;
+  if (state.batches.some((b) => b.batchCode.toUpperCase() === childCode.toUpperCase())) {
+    return { nextState: state, error: `رمز الباتش الفرعي ${childCode} موجود مسبقاً.` };
+  }
+  const cleanRouting = childRouting.trim() ? childRouting.trim().toUpperCase() : DEFAULT_ROUTING;
+  const now = new Date().toISOString();
+
+  const isPostMfg = source.manufacturedQty > 0;
+  const childBatch: BatchRecord = {
+    id: createId('bth'),
+    batchCode: childCode,
+    itemId: source.itemId,
+    supplier: source.supplier,
+    warehouseLocation: source.warehouseLocation,
+    receivedQty: Number(splitQty.toFixed(2)),
+    manufacturedQty: isPostMfg ? Number(splitQty.toFixed(2)) : 0,
+    packagedQty: 0,
+    remainingQty: Number(splitQty.toFixed(2)),
+    status: isPostMfg ? 'manufacturing' : 'received',
+    routing: cleanRouting,
+    routingNote: reason.trim() || `ناتج تقسيم من الباتش ${source.batchCode}`,
+    routingUpdatedAt: now,
+    routingUpdatedByName: actor.name,
+    parentBatchIds: [source.id],
+    sourceType: 'split',
+    docVersion: 1,
+    productionDate: source.productionDate,
+    expiryDate: source.expiryDate,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const nextSourceReceived = Math.max(0, Number((source.receivedQty - (isPostMfg ? 0 : splitQty)).toFixed(2)));
+  const nextSourceMfg = isPostMfg ? Math.max(0, Number((source.manufacturedQty - splitQty).toFixed(2))) : 0;
+  const nextSourceRemaining = Math.max(0, Number((source.remainingQty - splitQty).toFixed(2)));
+
+  const updatedSource: BatchRecord = {
+    ...source,
+    receivedQty: isPostMfg ? source.receivedQty : nextSourceReceived,
+    manufacturedQty: nextSourceMfg,
+    remainingQty: nextSourceRemaining,
+    allocatedQty: Math.min(source.allocatedQty ?? 0, nextSourceRemaining),
+    docVersion: (source.docVersion ?? 1) + 1,
+    updatedAt: now,
+  };
+
+  return {
+    nextState: {
+      ...state,
+      batches: [childBatch, ...state.batches.map((b) => (b.id === source.id ? updatedSource : b))],
+      auditLogs: appendAudit(
+        state,
+        actor,
+        'تقسيم باتش إلى جزء فرعي',
+        'batch',
+        `${source.batchCode} → ${childCode}`,
+        `تقسيم كمية ${formatNumber(splitQty)} بتوجيه ${cleanRouting}. السبب: ${reason.trim() || '—'}`
+      ),
+    },
+    message: `تم تقسيم الباتش وإنشاء الجزء الفرعي ${childCode} بتوجيه ${cleanRouting}.`,
+  };
+}
+
+export function mergeBatchRecords(
+  state: AppDatabaseState,
+  actor: AppUser,
+  sourceBatchIds: string[],
+  newBatchCode: string,
+  targetRouting: string,
+  reason: string
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'manage_batch_genealogy')) {
+    return { nextState: state, error: 'ليس لديك صلاحية دمج الباتشات.' };
+  }
+  const uniqueIds = Array.from(new Set(sourceBatchIds));
+  if (uniqueIds.length < 2) {
+    return { nextState: state, error: 'اختر باتشين على الأقل لإجراء الدمج.' };
+  }
+  const sources = state.batches.filter((b) => uniqueIds.includes(b.id));
+  if (sources.length < 2) return { nextState: state, error: 'تعذر العثور على الباتشات المحددة.' };
+  const firstItemId = sources[0].itemId;
+  if (sources.some((s) => s.itemId !== firstItemId)) {
+    return { nextState: state, error: 'يجب أن تكون جميع الباتشات المدمجة من نفس الصنف.' };
+  }
+  if (sources.some((s) => s.remainingQty <= 0)) {
+    return { nextState: state, error: 'لا يمكن دمج باتش رصيده المتبقي صفر.' };
+  }
+  const cleanCode = newBatchCode.trim().toUpperCase();
+  if (!cleanCode) return { nextState: state, error: 'يرجى إدخال رمز الباتش المدمج الجديد.' };
+  if (state.batches.some((b) => b.batchCode.toUpperCase() === cleanCode)) {
+    return { nextState: state, error: `رمز الباتش ${cleanCode} مستخدم مسبقاً.` };
+  }
+
+  const totalRemaining = Number(sources.reduce((s, b) => s + b.remainingQty, 0).toFixed(2));
+  const anyManufactured = sources.some((s) => s.manufacturedQty > 0);
+  const earliestExpiry = [...sources].sort((a, b) => a.expiryDate.localeCompare(b.expiryDate))[0].expiryDate;
+  const earliestProd = [...sources].sort((a, b) => a.productionDate.localeCompare(b.productionDate))[0].productionDate;
+  const cleanRouting = targetRouting.trim() ? targetRouting.trim().toUpperCase() : DEFAULT_ROUTING;
+  const now = new Date().toISOString();
+
+  const mergedBatch: BatchRecord = {
+    id: createId('bth'),
+    batchCode: cleanCode,
+    itemId: firstItemId,
+    supplier: Array.from(new Set(sources.map((s) => s.supplier))).join(' + '),
+    warehouseLocation: sources[0].warehouseLocation,
+    receivedQty: totalRemaining,
+    manufacturedQty: anyManufactured ? totalRemaining : 0,
+    packagedQty: 0,
+    remainingQty: totalRemaining,
+    status: anyManufactured ? 'manufacturing' : 'received',
+    routing: cleanRouting,
+    routingNote: reason.trim() || `دمج من: ${sources.map((s) => s.batchCode).join(', ')}`,
+    routingUpdatedAt: now,
+    routingUpdatedByName: actor.name,
+    parentBatchIds: sources.map((s) => s.id),
+    sourceType: 'merged',
+    docVersion: 1,
+    productionDate: earliestProd,
+    expiryDate: earliestExpiry,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const sourceIdSet = new Set(uniqueIds);
+  const updatedBatches = state.batches.map((b) =>
+    sourceIdSet.has(b.id)
+      ? {
+          ...b,
+          remainingQty: 0,
+          allocatedQty: 0,
+          allocationOrderCode: undefined,
+          status: 'completed' as const,
+          docVersion: (b.docVersion ?? 1) + 1,
+          updatedAt: now,
+        }
+      : b
+  );
+
+  return {
+    nextState: {
+      ...state,
+      batches: [mergedBatch, ...updatedBatches],
+      auditLogs: appendAudit(
+        state,
+        actor,
+        'دمج باتشات في باتش موحّد',
+        'batch',
+        cleanCode,
+        `دمج ${sources.map((s) => s.batchCode).join(' + ')} بإجمالي ${formatNumber(totalRemaining)} بتوجيه ${cleanRouting}.`
+      ),
+    },
+    message: `تم دمج ${sources.length} باتشات بنجاح في الباتش ${cleanCode}.`,
+  };
+}
+
+export interface BlastRadiusResult {
+  rootBatch: BatchRecord;
+  parents: BatchRecord[];
+  descendants: BatchRecord[];
+  sharedLineBatches: BatchRecord[];
+  affectedWorkOrders: WorkOrder[];
+  affectedBatches: BatchRecord[];
+  totalValueAtRisk: number;
+  totalRemainingAffected: number;
+}
+
+export function getBlastRadius(state: AppDatabaseState, batchId: string): BlastRadiusResult | null {
+  const rootBatch = state.batches.find((b) => b.id === batchId);
+  if (!rootBatch) return null;
+
+  const byId = new Map(state.batches.map((b) => [b.id, b]));
+  const parentIds = new Set(rootBatch.parentBatchIds || []);
+  const parents = Array.from(parentIds)
+    .map((id) => byId.get(id))
+    .filter((b): b is BatchRecord => Boolean(b));
+
+  // BFS downstream to capture all split/merged descendants
+  const descendantIds = new Set<string>();
+  const queue = [rootBatch.id];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const candidate of state.batches) {
+      if (candidate.id !== rootBatch.id && !descendantIds.has(candidate.id) && (candidate.parentBatchIds || []).includes(current)) {
+        descendantIds.add(candidate.id);
+        queue.push(candidate.id);
+      }
+    }
+  }
+  const descendants = Array.from(descendantIds)
+    .map((id) => byId.get(id))
+    .filter((b): b is BatchRecord => Boolean(b));
+
+  // Shared line & shift on same calendar day (potential cross-contact before line clearance)
+  const rootLineMoves = state.movements.filter(
+    (m) => m.batchId === rootBatch.id && (m.stage === 'manufacturing' || m.stage === 'packaging') && m.lineName
+  );
+  const sharedIds = new Set<string>();
+  for (const rm of rootLineMoves) {
+    const day = rm.createdAt.slice(0, 10);
+    for (const m of state.movements) {
+      if (
+        m.batchId !== rootBatch.id &&
+        !descendantIds.has(m.batchId) &&
+        !parentIds.has(m.batchId) &&
+        m.lineName === rm.lineName &&
+        m.shift === rm.shift &&
+        m.createdAt.slice(0, 10) === day
+      ) {
+        sharedIds.add(m.batchId);
+      }
+    }
+  }
+  const sharedLineBatches = Array.from(sharedIds)
+    .map((id) => byId.get(id))
+    .filter((b): b is BatchRecord => Boolean(b));
+
+  const lineageIds = new Set([rootBatch.id, ...descendantIds]);
+  const affectedWoCodes = new Set(
+    state.movements
+      .filter((m) => m.stage === 'packaging' && lineageIds.has(m.batchId) && m.workOrderCode)
+      .map((m) => m.workOrderCode!.toUpperCase())
+  );
+  const affectedWorkOrders = state.workOrders.filter((w) => affectedWoCodes.has(w.orderCode.toUpperCase()));
+
+  const affectedMap = new Map<string, BatchRecord>();
+  affectedMap.set(rootBatch.id, rootBatch);
+  for (const b of descendants) affectedMap.set(b.id, b);
+  const affectedBatches = Array.from(affectedMap.values());
+
+  const totalValueAtRisk = Number(
+    affectedBatches.reduce((sum, b) => sum + getBatchValue(state, b, 'received'), 0).toFixed(2)
+  );
+  const totalRemainingAffected = Number(
+    affectedBatches.reduce((sum, b) => sum + b.remainingQty, 0).toFixed(2)
+  );
+
+  return {
+    rootBatch,
+    parents,
+    descendants,
+    sharedLineBatches,
+    affectedWorkOrders,
+    affectedBatches,
+    totalValueAtRisk,
+    totalRemainingAffected,
+  };
+}
+
+export function triggerEmergencyStopShip(
+  state: AppDatabaseState,
+  actor: AppUser,
+  rootBatchId: string,
+  reason: string
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'trigger_stop_ship')) {
+    return { nextState: state, error: 'ليس لديك صلاحية تفعيل إيقاف الشحن الفوري.' };
+  }
+  const blast = getBlastRadius(state, rootBatchId);
+  if (!blast) return { nextState: state, error: 'الباتش غير موجود.' };
+  const cleanReason = reason.trim();
+  if (!cleanReason) return { nextState: state, error: 'يجب توثيق سبب إيقاف الشحن الفوري.' };
+
+  const now = new Date().toISOString();
+  const affectedIdSet = new Set(blast.affectedBatches.map((b) => b.id));
+  const stopOrder: StopShipOrder = {
+    id: createId('ss'),
+    rootBatchId: blast.rootBatch.id,
+    rootBatchCode: blast.rootBatch.batchCode,
+    affectedBatchIds: blast.affectedBatches.map((b) => b.id),
+    affectedBatchCodes: blast.affectedBatches.map((b) => b.batchCode),
+    reason: cleanReason,
+    valueAtRisk: blast.totalValueAtRisk,
+    triggeredByName: actor.name,
+    triggeredAt: now,
+    status: 'active',
+  };
+
+  const criticalIssue: WorkflowIssue = {
+    id: createId('iss'),
+    batchId: blast.rootBatch.id,
+    batchCode: blast.rootBatch.batchCode,
+    title: `إيقاف شحن فوري: ${blast.rootBatch.batchCode} (${blast.affectedBatches.length} باتش)`,
+    description: `${cleanReason} — الباتشات المجمدة: ${blast.affectedBatches.map((b) => b.batchCode).join('، ')}`,
+    severity: 'critical',
+    status: 'open',
+    reportedByName: actor.name,
+    reportedByRole: actor.role,
+    createdAt: now,
+  };
+
+  return {
+    nextState: {
+      ...state,
+      batches: state.batches.map((b) =>
+        affectedIdSet.has(b.id)
+          ? {
+              ...b,
+              status: 'on_hold' as const,
+              holdReason: `إيقاف شحن طارئ: ${cleanReason}`,
+              stopShipActive: true,
+              stopShipReason: cleanReason,
+              stopShipAt: now,
+              stopShipByName: actor.name,
+              docVersion: (b.docVersion ?? 1) + 1,
+              updatedAt: now,
+            }
+          : b
+      ),
+      issues: [criticalIssue, ...state.issues],
+      stopShipOrders: [stopOrder, ...(state.stopShipOrders || [])],
+      auditLogs: appendAudit(
+        state,
+        actor,
+        'تفعيل إيقاف شحن فوري للطوارئ',
+        'batch',
+        blast.rootBatch.batchCode,
+        `تجميد ${blast.affectedBatches.length} باتش (${blast.affectedBatches.map((b) => b.batchCode).join(', ')}). السبب: ${cleanReason}`
+      ),
+    },
+    message: `تم تجميد ${blast.affectedBatches.length} باتش فوراً وإصدار أمر إيقاف شحن.`,
+  };
+}
+
+export function releaseEmergencyStopShip(
+  state: AppDatabaseState,
+  actor: AppUser,
+  stopOrderId: string,
+  resolutionNote: string
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'trigger_stop_ship')) {
+    return { nextState: state, error: 'ليس لديك صلاحية رفع إيقاف الشحن.' };
+  }
+  const order = (state.stopShipOrders || []).find((s) => s.id === stopOrderId);
+  if (!order) return { nextState: state, error: 'أمر الإيقاف غير موجود.' };
+  const affectedIdSet = new Set(order.affectedBatchIds);
+  const now = new Date().toISOString();
+
+  return {
+    nextState: {
+      ...state,
+      batches: state.batches.map((b) => {
+        if (!affectedIdSet.has(b.id)) return b;
+        const nextStatus =
+          b.packagedQty >= b.manufacturedQty && b.manufacturedQty > 0
+            ? 'completed'
+            : b.packagedQty > 0
+            ? 'packaging'
+            : b.manufacturedQty > 0
+            ? 'manufacturing'
+            : 'received';
+        return {
+          ...b,
+          status: nextStatus,
+          holdReason: undefined,
+          stopShipActive: false,
+          stopShipReason: undefined,
+          docVersion: (b.docVersion ?? 1) + 1,
+          updatedAt: now,
+        };
+      }),
+      stopShipOrders: (state.stopShipOrders || []).map((s) =>
+        s.id === stopOrderId
+          ? {
+              ...s,
+              status: 'resolved' as const,
+              resolvedAt: now,
+              resolvedByName: actor.name,
+              resolutionNote: resolutionNote.trim() || 'تم التحقق ورفع الحظر.',
+            }
+          : s
+      ),
+      auditLogs: appendAudit(
+        state,
+        actor,
+        'رفع قرار إيقاف الشحن',
+        'batch',
+        order.rootBatchCode,
+        resolutionNote.trim() || 'تم الفحص وتحرير الباتشات المرتبطة.'
+      ),
+    },
+    message: `تم رفع إيقاف الشحن عن الباتشات المرتبطة بـ ${order.rootBatchCode}.`,
+  };
+}
+
+export interface SupplierScorecard {
+  supplier: string;
+  batchCount: number;
+  totalReceived: number;
+  avgYieldPct: number | null;
+  dropCount: number;
+  dropRatePct: number;
+  waitingCount: number;
+  openIssuesCount: number;
+  valueAtRisk: number;
+  score: number;
+  driftAlert?: string;
+}
+
+export function getSupplierScorecards(state: AppDatabaseState): SupplierScorecard[] {
+  const bySupplier = new Map<string, BatchRecord[]>();
+  for (const b of state.batches) {
+    const key = b.supplier.trim() || 'غير محدد';
+    const list = bySupplier.get(key) || [];
+    list.push(b);
+    bySupplier.set(key, list);
+  }
+
+  return Array.from(bySupplier.entries())
+    .map(([supplier, batches]) => {
+      const totalReceived = Number(batches.reduce((s, b) => s + b.receivedQty, 0).toFixed(2));
+      const mfgBatches = batches.filter((b) => b.receivedQty > 0 && b.manufacturedQty > 0);
+      const yieldValues = mfgBatches.map((b) => (b.manufacturedQty / b.receivedQty) * 100);
+      const avgYieldPct = yieldValues.length > 0
+        ? Number((yieldValues.reduce((a, c) => a + c, 0) / yieldValues.length).toFixed(1))
+        : null;
+
+      const dropBatches = batches.filter((b) => getBatchRouting(b) === 'DROP');
+      const waitingBatches = batches.filter((b) => getBatchRouting(b) === DEFAULT_ROUTING);
+      const batchIds = new Set(batches.map((b) => b.id));
+      const openIssuesCount = state.issues.filter((i) => i.batchId && batchIds.has(i.batchId) && i.status !== 'resolved').length;
+      const dropRatePct = batches.length > 0 ? Number(((dropBatches.length / batches.length) * 100).toFixed(1)) : 0;
+      const valueAtRisk = Number(
+        batches
+          .filter((b) => getBatchRouting(b) === 'DROP' || getBatchRouting(b) === DEFAULT_ROUTING || b.status === 'on_hold')
+          .reduce((s, b) => s + getBatchValue(state, b, 'remaining'), 0)
+          .toFixed(2)
+      );
+
+      // Early drift detection: check recent 3 manufactured batches vs earlier average
+      let driftAlert: string | undefined;
+      const orderedMfg = [...mfgBatches].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      if (orderedMfg.length >= 3) {
+        const lastYield = (orderedMfg[orderedMfg.length - 1].manufacturedQty / orderedMfg[orderedMfg.length - 1].receivedQty) * 100;
+        const prevYield = (orderedMfg[orderedMfg.length - 2].manufacturedQty / orderedMfg[orderedMfg.length - 2].receivedQty) * 100;
+        const earliestYield = (orderedMfg[0].manufacturedQty / orderedMfg[0].receivedQty) * 100;
+        if (lastYield < earliestYield - 4 && lastYield < prevYield) {
+          driftAlert = `تراجع متتالٍ في الإنتاجية من ${earliestYield.toFixed(1)}% إلى ${lastYield.toFixed(1)}%`;
+        }
+      }
+      if (!driftAlert && dropRatePct >= 25 && dropBatches.length >= 1) {
+        driftAlert = `ارتفاع نسبة التحويل إلى DROP (${dropRatePct}%)`;
+      }
+
+      const baseYield = avgYieldPct ?? 95;
+      const score = Math.max(0, Math.min(100, Math.round(baseYield - dropRatePct * 0.6 - openIssuesCount * 5)));
+
+      return {
+        supplier,
+        batchCount: batches.length,
+        totalReceived,
+        avgYieldPct,
+        dropCount: dropBatches.length,
+        dropRatePct,
+        waitingCount: waitingBatches.length,
+        openIssuesCount,
+        valueAtRisk,
+        score,
+        driftAlert,
+      };
+    })
+    .sort((a, b) => a.score - b.score);
+}
+
+export interface ValueRecoverySuggestion {
+  batch: BatchRecord;
+  itemName: string;
+  unit: string;
+  routing: string;
+  daysUntilExpiry: number;
+  waitingDays: number;
+  fullLossValue: number;
+  estimatedRescueValue: number;
+  suggestion: string;
+}
+
+export function getValueRecoverySuggestions(state: AppDatabaseState): ValueRecoverySuggestion[] {
+  const suggestions: ValueRecoverySuggestion[] = [];
+  for (const batch of state.batches) {
+    if (batch.remainingQty <= 0) continue;
+    const routing = getBatchRouting(batch);
+    const days = getDaysUntil(batch.expiryDate);
+    const waitingDays = getBatchWaitingDays(batch);
+    const isAtRisk = routing === DEFAULT_ROUTING || (days <= 45 && routing !== 'DROP') || batch.status === 'on_hold';
+    if (!isAtRisk) continue;
+
+    const item = state.items.find((i) => i.id === batch.itemId);
+    const fullLossValue = getBatchValue(state, batch, 'remaining');
+    const rescueRate = days <= 15 ? 0.55 : days <= 45 ? 0.75 : 0.85;
+    const estimatedRescueValue = Number((fullLossValue * rescueRate).toFixed(2));
+
+    let suggestion = '';
+    if (batch.status === 'on_hold') {
+      suggestion = 'إعادة فحص وتقسيم الجزء السليم لإعادة توجيهه بدلاً من تجميد كامل الكمية.';
+    } else if (days <= 30) {
+      suggestion = 'صلاحية قريبة: أعد التوجيه لوجهة سريعة الصرف أو خصّصه لأقرب أمر شغل محلي لتجنب الإعدام.';
+    } else if (routing === DEFAULT_ROUTING) {
+      suggestion = `معلّق منذ ${waitingDays} يوم في WAITING: اعتمد توجيهه (EU / FDA / محلي) أو قسّمه لتفريغ رأس المال.`;
+    } else {
+      suggestion = 'راجع إمكانية إعادة التوجيه لوجهة أقل تشدداً بدلاً من التحويل إلى DROP.';
+    }
+
+    suggestions.push({
+      batch,
+      itemName: item?.name || '—',
+      unit: item?.unit || '',
+      routing,
+      daysUntilExpiry: days,
+      waitingDays,
+      fullLossValue,
+      estimatedRescueValue,
+      suggestion,
+    });
+  }
+  return suggestions.sort((a, b) => a.daysUntilExpiry - b.daysUntilExpiry || b.fullLossValue - a.fullLossValue);
+}
+
+export function createAuditRoomRecord(
+  state: AppDatabaseState,
+  actor: AppUser,
+  input: {
+    title: string;
+    inspectorName: string;
+    routingFilter?: string;
+    batchCodes: string[];
+    expiresAt: string;
+  }
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'manage_audit_rooms')) {
+    return { nextState: state, error: 'ليس لديك صلاحية إنشاء غرف المراجعة للمفتشين.' };
+  }
+  if (!input.title.trim() || !input.inspectorName.trim()) {
+    return { nextState: state, error: 'يرجى إدخال عنوان الغرفة واسم المفتش أو الجهة.' };
+  }
+  const code = `AUD-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.floor(10 + Math.random() * 89)}`;
+  const room: AuditRoomRecord = {
+    id: createId('rm'),
+    title: input.title.trim(),
+    inspectorName: input.inspectorName.trim(),
+    accessCode: code,
+    routingFilter: input.routingFilter?.trim() ? input.routingFilter.trim().toUpperCase() : undefined,
+    batchCodes: input.batchCodes.map((c) => c.trim().toUpperCase()).filter(Boolean),
+    expiresAt: input.expiresAt,
+    active: true,
+    createdByName: actor.name,
+    createdAt: new Date().toISOString(),
+  };
+
+  return {
+    nextState: {
+      ...state,
+      auditRooms: [room, ...(state.auditRooms || [])],
+      auditLogs: appendAudit(
+        state,
+        actor,
+        'إنشاء غرفة مراجعة للمفتشين',
+        'permission',
+        code,
+        `${room.title} — ${room.inspectorName} (صالحة حتى ${room.expiresAt})`
+      ),
+    },
+    message: `تم إنشاء غرفة المراجعة برمز ${code}.`,
+  };
+}
+
+export function toggleAuditRoomActive(
+  state: AppDatabaseState,
+  actor: AppUser,
+  roomId: string
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'manage_audit_rooms')) {
+    return { nextState: state, error: 'ليس لديك صلاحية تعديل غرف المراجعة.' };
+  }
+  const room = (state.auditRooms || []).find((r) => r.id === roomId);
+  if (!room) return { nextState: state, error: 'الغرفة غير موجودة.' };
+
+  return {
+    nextState: {
+      ...state,
+      auditRooms: (state.auditRooms || []).map((r) => (r.id === roomId ? { ...r, active: !r.active } : r)),
+      auditLogs: appendAudit(
+        state,
+        actor,
+        room.active ? 'إيقاف غرفة مراجعة' : 'إعادة تفعيل غرفة مراجعة',
+        'permission',
+        room.accessCode,
+        room.title
+      ),
+    },
+  };
+}

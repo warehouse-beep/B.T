@@ -1,0 +1,598 @@
+import React, { useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Layers, Plus, Search, X } from 'lucide-react';
+import type { AppDatabaseState, AppUser, BatchStatus, ItemCatalog } from '../types/domain';
+import {
+  formatCurrency,
+  formatDateAr,
+  formatNumber,
+  generateNextItemSku,
+  getBatchRouting,
+  hasPermission,
+} from '../services/dataService';
+import { RoutingTag } from './RoutingTag';
+
+interface ItemsViewProps {
+  state: AppDatabaseState;
+  currentUser: AppUser;
+  selectedItemId: string | null;
+  canViewFinance?: boolean;
+  onSelectItem: (itemId: string | null) => void;
+  onCreateItem: (item: Omit<ItemCatalog, 'id' | 'createdAt'>) => { error?: string; message?: string };
+  onOpenBatch: (batchId: string) => void;
+  onUpdateUnitCost?: (itemId: string, unitCost: number) => { error?: string; message?: string };
+}
+
+const STATUS_LABEL: Record<BatchStatus, string> = {
+  received: 'مستلم',
+  manufacturing: 'مصنّع',
+  packaging: 'قيد التعبئة',
+  completed: 'مكتمل',
+  on_hold: 'موقوف للجودة',
+};
+
+export const ItemsView: React.FC<ItemsViewProps> = ({
+  state,
+  currentUser,
+  selectedItemId,
+  canViewFinance = false,
+  onSelectItem,
+  onCreateItem,
+  onOpenBatch,
+  onUpdateUnitCost,
+}) => {
+  const canCreate = hasPermission(currentUser, state.rolePermissions, 'create_item');
+
+  const [query, setQuery] = useState('');
+  const [showAdd, setShowAdd] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Add item form
+  const [sku, setSku] = useState('');
+  const [name, setName] = useState('');
+  const [category, setCategory] = useState('');
+  const [unit, setUnit] = useState<ItemCatalog['unit']>('كجم');
+  const [shelfLifeDays, setShelfLifeDays] = useState('365');
+  const [minAlertQty, setMinAlertQty] = useState('0');
+  const [unitCost, setUnitCost] = useState('');
+
+  // Inline unit cost edit
+  const [editingCostItemId, setEditingCostItemId] = useState<string | null>(null);
+  const [costDraft, setCostDraft] = useState('');
+
+  const itemStats = useMemo(() => {
+    return state.items.map((item) => {
+      const batches = state.batches.filter((b) => b.itemId === item.id);
+      const received = batches.reduce((s, b) => s + b.receivedQty, 0);
+      const manufactured = batches.reduce((s, b) => s + b.manufacturedQty, 0);
+      const packaged = batches.reduce((s, b) => s + b.packagedQty, 0);
+      const remaining = batches.reduce((s, b) => s + b.remainingQty, 0);
+
+      const byRoutingMap = new Map<string, { routing: string; count: number; remaining: number; received: number }>();
+      for (const b of batches) {
+        const r = getBatchRouting(b);
+        const cur = byRoutingMap.get(r) || { routing: r, count: 0, remaining: 0, received: 0 };
+        cur.count += 1;
+        cur.remaining = Number((cur.remaining + b.remainingQty).toFixed(2));
+        cur.received = Number((cur.received + b.receivedQty).toFixed(2));
+        byRoutingMap.set(r, cur);
+      }
+      const byRouting = Array.from(byRoutingMap.values()).sort((a, b) =>
+        a.routing === 'WAITING' ? -1 : b.routing === 'WAITING' ? 1 : a.routing.localeCompare(b.routing, 'ar')
+      );
+
+      return { item, batches, received, manufactured, packaged, remaining, byRouting };
+    });
+  }, [state.items, state.batches]);
+
+  const filteredStats = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return itemStats;
+    return itemStats.filter(
+      (s) =>
+        s.item.name.toLowerCase().includes(q) ||
+        s.item.sku.toLowerCase().includes(q) ||
+        s.item.category.toLowerCase().includes(q) ||
+        s.batches.some(
+          (b) =>
+            b.batchCode.toLowerCase().includes(q) ||
+            getBatchRouting(b).toLowerCase().includes(q)
+        )
+    );
+  }, [itemStats, query]);
+
+  const activeStat =
+    filteredStats.find((s) => s.item.id === selectedItemId) ||
+    filteredStats[0] ||
+    null;
+
+  const handleAddItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    const resolvedSku = sku.trim().toUpperCase() || generateNextItemSku(state.items);
+    const res = onCreateItem({
+      sku: resolvedSku,
+      name,
+      category: category.trim() || 'عام',
+      unit,
+      shelfLifeDays: Number(shelfLifeDays) || 365,
+      minAlertQty: Number(minAlertQty) || 0,
+      unitCost: canViewFinance && unitCost.trim() ? Math.max(0, Number(unitCost) || 0) : undefined,
+    });
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error });
+    } else {
+      setFeedback({ type: 'ok', text: res.message || `تم إضافة الصنف بكود ${resolvedSku}.` });
+      setSku('');
+      setName('');
+      setCategory('');
+      setUnitCost('');
+      setShowAdd(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <div className="flex items-center gap-2 text-xs font-medium text-[#0F766E] dark:text-teal-400">
+            <Layers className="h-4 w-4" />
+            <span>التتبع المزدوج للأصناف والباتشات</span>
+          </div>
+          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            الأصناف
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+            تتبّع كل صنف لمعرفة عدد الباتشات التابعة له وإجمالي كمياته وتوزيعها حسب التوجيه.
+          </p>
+        </div>
+
+        {canCreate && (
+          <button
+            type="button"
+            onClick={() => {
+              setShowAdd((s) => {
+                const next = !s;
+                if (next) setSku(generateNextItemSku(state.items));
+                return next;
+              });
+            }}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#115E59] whitespace-nowrap shrink-0"
+          >
+            <Plus className="h-4 w-4" />
+            <span>إضافة صنف جديد</span>
+          </button>
+        )}
+      </div>
+
+      {feedback && (
+        <div
+          role={feedback.type === 'err' ? 'alert' : 'status'}
+          className={`flex items-center gap-2.5 rounded-lg border px-4 py-3 text-sm font-medium ${
+            feedback.type === 'ok'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-200'
+              : 'border-red-200 bg-red-50 text-red-900 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-200'
+          }`}
+        >
+          {feedback.type === 'ok' ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+          ) : (
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+          )}
+          <span className="flex-1">{feedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="rounded p-0.5 opacity-70 hover:opacity-100"
+            aria-label="إغلاق الرسالة"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {showAdd && canCreate && (
+        <form
+          onSubmit={handleAddItem}
+          className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+        >
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+            إضافة صنف جديد
+          </h2>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  رمز الصنف (تلقائي)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setSku(generateNextItemSku(state.items))}
+                  className="text-[11px] font-semibold text-[#0F766E] hover:underline dark:text-teal-400"
+                >
+                  توليد جديد
+                </button>
+              </div>
+              <input
+                dir="ltr"
+                value={sku}
+                onChange={(e) => setSku(e.target.value)}
+                placeholder={generateNextItemSku(state.items)}
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-left font-mono text-sm text-slate-900 focus:border-[#0F766E] focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:focus:bg-slate-950"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">اسم الصنف</label>
+              <input
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="أدخل اسم الصنف"
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">الفئة</label>
+              <input
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                placeholder="مثال: مواد خام"
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">وحدة القياس</label>
+              <select
+                value={unit}
+                onChange={(e) => setUnit(e.target.value as ItemCatalog['unit'])}
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              >
+                <option value="كجم">كجم</option>
+                <option value="لتر">لتر</option>
+                <option value="وحدة">وحدة</option>
+                <option value="كرتونة">كرتونة</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">مدة الصلاحية (يوم)</label>
+              <input
+                type="number"
+                min="1"
+                value={shelfLifeDays}
+                onChange={(e) => setShelfLifeDays(e.target.value)}
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">حد التنبيه الأدنى</label>
+              <input
+                type="number"
+                min="0"
+                value={minAlertQty}
+                onChange={(e) => setMinAlertQty(e.target.value)}
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+            </div>
+            {canViewFinance && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  التكلفة التقديرية للوحدة (اختياري)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={unitCost}
+                  onChange={(e) => setUnitCost(e.target.value)}
+                  placeholder="0.00"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+              </div>
+            )}
+          </div>
+          <div className="mt-4 flex items-center gap-2">
+            <button
+              type="submit"
+              className="min-h-[40px] rounded-lg bg-[#0F766E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#115E59]"
+            >
+              حفظ الصنف
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAdd(false)}
+              className="min-h-[40px] rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 dark:border-slate-700 dark:text-slate-300"
+            >
+              إلغاء
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Search */}
+      <div className="relative w-full max-w-md">
+        <Search className="pointer-events-none absolute right-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="بحث باسم الصنف أو رمزه أو رقم باتش أو توجيه..."
+          className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white pr-10 pl-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+        />
+      </div>
+
+      {filteredStats.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
+          {state.items.length === 0
+            ? 'لا توجد أصناف مسجلة بعد. ابدأ بإضافة أول صنف لمتابعة باتشاته وكمياته.'
+            : 'لا توجد أصناف مطابقة للبحث الحالي.'}
+        </div>
+      ) : (
+        <div className="grid gap-6 lg:grid-cols-12 items-start">
+          {/* Items List */}
+          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white lg:col-span-5 dark:border-slate-800 dark:bg-slate-900">
+            <div className="border-b border-slate-200 px-4 py-3 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:text-slate-400">
+              قائمة الأصناف ({filteredStats.length})
+            </div>
+            <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+              {filteredStats.map((st) => {
+                const selected = activeStat?.item.id === st.item.id;
+                return (
+                  <li key={st.item.id}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectItem(st.item.id)}
+                      className={`flex w-full flex-col gap-2 px-4 py-3.5 text-right transition-colors ${
+                        selected
+                          ? 'bg-[#0F766E]/8 dark:bg-teal-500/10'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className={`truncate text-sm font-semibold ${selected ? 'text-[#0F766E] dark:text-teal-300' : 'text-slate-900 dark:text-white'}`}>
+                            {st.item.name}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            <span className="font-mono">{st.item.sku}</span>
+                            <span className="mx-1.5">·</span>
+                            <span>{st.item.category}</span>
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-left">
+                          <div className="font-mono text-xs font-semibold tabular-nums text-slate-900 dark:text-white">
+                            {formatNumber(st.remaining)} {st.item.unit}
+                          </div>
+                          <div className="text-[11px] text-slate-500 tabular-nums">
+                            {st.batches.length} باتش
+                          </div>
+                        </div>
+                      </div>
+
+                      {st.byRouting.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+                          {st.byRouting.map((gr) => (
+                            <span key={gr.routing} className="inline-flex items-center gap-1">
+                              <RoutingTag routing={gr.routing} className="text-[11px]" />
+                              <span className="font-mono text-slate-500 tabular-nums">({gr.count})</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+
+          {/* Active Item Details & Linked Batches */}
+          {activeStat && (
+            <section className="space-y-5 lg:col-span-7">
+              <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-mono">{activeStat.item.sku}</span>
+                      <span className="mx-1.5">·</span>
+                      <span>{activeStat.item.category}</span>
+                      <span className="mx-1.5">·</span>
+                      <span>الوحدة: {activeStat.item.unit}</span>
+                    </div>
+                    <h2 className="mt-1 text-xl font-bold text-slate-900 dark:text-white">
+                      {activeStat.item.name}
+                    </h2>
+                  </div>
+                  <div className="text-left text-xs text-slate-500 dark:text-slate-400 space-y-0.5">
+                    <div>حد التنبيه: <span className="font-mono font-medium text-slate-900 dark:text-white">{formatNumber(activeStat.item.minAlertQty)}</span></div>
+                    <div>الصلاحية: <span className="font-mono font-medium text-slate-900 dark:text-white">{activeStat.item.shelfLifeDays}</span> يوم</div>
+                    {canViewFinance && (
+                      <div className="pt-1">
+                        {editingCostItemId === activeStat.item.id && onUpdateUnitCost ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const res = onUpdateUnitCost(activeStat.item.id, Math.max(0, Number(costDraft) || 0));
+                              if (res.error) setFeedback({ type: 'err', text: res.error });
+                              else setFeedback({ type: 'ok', text: res.message || 'تم تحديث تكلفة الوحدة.' });
+                              setEditingCostItemId(null);
+                            }}
+                            className="inline-flex items-center gap-1.5"
+                          >
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              autoFocus
+                              value={costDraft}
+                              onChange={(e) => setCostDraft(e.target.value)}
+                              className="h-7 w-24 rounded border border-slate-300 bg-white px-2 text-left font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                            />
+                            <button type="submit" className="rounded bg-[#0F766E] px-2 py-1 text-[11px] font-semibold text-white">حفظ</button>
+                            <button type="button" onClick={() => setEditingCostItemId(null)} className="text-[11px] text-slate-400">إلغاء</button>
+                          </form>
+                        ) : (
+                          <div className="flex items-center justify-end gap-2">
+                            <span>
+                              تكلفة الوحدة:{' '}
+                              <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                                {formatCurrency(activeStat.item.unitCost ?? 0)}
+                              </span>
+                            </span>
+                            {onUpdateUnitCost && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingCostItemId(activeStat.item.id);
+                                  setCostDraft(String(activeStat.item.unitCost ?? 0));
+                                }}
+                                className="text-[11px] font-semibold text-[#0F766E] hover:underline dark:text-teal-400"
+                              >
+                                تعديل
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {(activeStat.item.unitCost ?? 0) > 0 && (
+                          <div className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                            قيمة المتبقي:{' '}
+                            <span className="font-mono font-bold text-[#0F766E] dark:text-teal-400">
+                              {formatCurrency(activeStat.remaining * (activeStat.item.unitCost ?? 0))}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Totals Grid */}
+                <div className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-slate-200 bg-slate-200 sm:grid-cols-5 dark:border-slate-800 dark:bg-slate-800">
+                  <div className="bg-white p-3 dark:bg-slate-900">
+                    <div className="text-[11px] text-slate-500">عدد الباتشات</div>
+                    <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
+                      {activeStat.batches.length}
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 dark:bg-slate-900">
+                    <div className="text-[11px] text-slate-500">إجمالي المستلم</div>
+                    <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
+                      {formatNumber(activeStat.received)}
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 dark:bg-slate-900">
+                    <div className="text-[11px] text-slate-500">إجمالي المصنّع</div>
+                    <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
+                      {formatNumber(activeStat.manufactured)}
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 dark:bg-slate-900">
+                    <div className="text-[11px] text-slate-500">المنصرف</div>
+                    <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
+                      {formatNumber(activeStat.packaged)}
+                    </div>
+                  </div>
+                  <div className="col-span-2 bg-white p-3 sm:col-span-1 dark:bg-slate-900">
+                    <div className="text-[11px] text-slate-500">المتبقي</div>
+                    <div className="mt-0.5 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
+                      {formatNumber(activeStat.remaining)}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Routing Breakdown */}
+                {activeStat.byRouting.length > 0 && (
+                  <div className="mt-4 border-t border-slate-100 pt-4 dark:border-slate-800">
+                    <h3 className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      توزيع باتشات هذا الصنف حسب التوجيه
+                    </h3>
+                    <div className="mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                      {activeStat.byRouting.map((gr) => (
+                        <div
+                          key={gr.routing}
+                          className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5 dark:border-slate-800 dark:bg-slate-800/40"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <RoutingTag routing={gr.routing} />
+                            <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                              {gr.count} باتش
+                            </span>
+                          </div>
+                          <div className="mt-1 font-mono text-xs font-semibold tabular-nums text-slate-900 dark:text-white">
+                            {formatNumber(gr.remaining)} {activeStat.item.unit} متبقي
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Linked Batches List */}
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                <div className="border-b border-slate-200 px-5 py-3.5 text-sm font-semibold text-slate-900 dark:border-slate-800 dark:text-white">
+                  الباتشات التابعة لصنف «{activeStat.item.name}» ({activeStat.batches.length})
+                </div>
+
+                {activeStat.batches.length === 0 ? (
+                  <p className="p-8 text-center text-xs text-slate-500">
+                    لم يتم تسجيل أي باتشات لهذا الصنف بعد.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-right text-sm">
+                      <thead className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
+                        <tr>
+                          <th className="px-4 py-3">رقم الباتش</th>
+                          <th className="px-4 py-3">التوجيه</th>
+                          <th className="px-4 py-3">الحالة</th>
+                          <th className="px-4 py-3 text-left">المستلم</th>
+                          <th className="px-4 py-3 text-left">المصنّع</th>
+                          <th className="px-4 py-3 text-left">المنصرف</th>
+                          <th className="px-4 py-3 text-left">المتبقي</th>
+                          <th className="px-4 py-3 text-left">الصلاحية</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {activeStat.batches.map((b) => (
+                          <tr
+                            key={b.id}
+                            onClick={() => onOpenBatch(b.id)}
+                            className="cursor-pointer transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                          >
+                            <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                              {b.batchCode}
+                            </td>
+                            <td className="px-4 py-3">
+                              <RoutingTag routing={b.routing} />
+                            </td>
+                            <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+                              {STATUS_LABEL[b.status]}
+                            </td>
+                            <td className="px-4 py-3 text-left font-mono text-xs tabular-nums">
+                              {formatNumber(b.receivedQty)}
+                            </td>
+                            <td className="px-4 py-3 text-left font-mono text-xs tabular-nums text-[#0F766E] dark:text-teal-400">
+                              {formatNumber(b.manufacturedQty)}
+                            </td>
+                            <td className="px-4 py-3 text-left font-mono text-xs tabular-nums">
+                              {formatNumber(b.packagedQty)}
+                            </td>
+                            <td className="px-4 py-3 text-left font-mono text-xs font-semibold tabular-nums">
+                              {formatNumber(b.remainingQty)}
+                            </td>
+                            <td className="px-4 py-3 text-left text-xs text-slate-500 tabular-nums">
+                              {formatDateAr(b.expiryDate)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

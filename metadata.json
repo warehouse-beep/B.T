@@ -1,0 +1,6 @@
+{
+  "name": "بستانة تراك — تتبع الأصناف والباتشات",
+  "description": "نظام مؤسسي لتتبع الأصناف والباتشات عبر مراحل الاستلام والتصنيع والتعبئة مع إدارة الصلاحيات والتحديث التلقائي.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
