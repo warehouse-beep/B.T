@@ -188,12 +188,24 @@ export async function signOutSupabase(): Promise<void> {
   await client.auth.signOut();
 }
 
+export async function checkNeedsAdminSetupSupabase(): Promise<boolean | null> {
+  try {
+    const client = getSupabaseClient();
+    if (!client) return null;
+    const { data, error } = await client.rpc('needs_admin_setup');
+    if (error || typeof data !== 'boolean') return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
 export async function bootstrapAdminSupabase(input: {
   name: string;
   email: string;
   employeeCode: string;
   password: string;
-}): Promise<{ userId?: string; error?: string }> {
+}): Promise<{ userId?: string; error?: string; alreadyInitialized?: boolean }> {
   try {
     const client = requireClient();
     const cleanEmail = input.email.trim().toLowerCase();
@@ -249,6 +261,14 @@ export async function bootstrapAdminSupabase(input: {
     });
 
     if (profileErr && !profileErr.message.toLowerCase().includes('duplicate key')) {
+      const lowerMsg = profileErr.message.toLowerCase();
+      if (lowerMsg.includes('row-level security')) {
+        await client.auth.signOut();
+        return {
+          error: 'تم إعداد حساب مدير النظام مسبقاً. يرجى تسجيل الدخول بالبريد الإلكتروني وكلمة المرور.',
+          alreadyInitialized: true,
+        };
+      }
       return { error: mapSupabaseErrorAr(profileErr.message) };
     }
 

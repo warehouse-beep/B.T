@@ -1,0 +1,8 @@
+{
+  "appId": "com.bostana.trackingsystem",
+  "appName": "Tracking System",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}

@@ -92,6 +92,7 @@ import { parseScanCode } from './utils/scanParser';
 import { getSupabaseClient, isSupabaseConfigured } from './lib/supabaseClient';
 import {
   bootstrapAdminSupabase,
+  checkNeedsAdminSetupSupabase,
   dbChangeUserRole,
   dbCreateIssue,
   dbCreateItem,
@@ -112,6 +113,7 @@ import {
 } from './services/supabaseSync';
 
 const THEME_KEY = 'tracking_system_theme';
+const CLOUD_ADMIN_READY_KEY = 'tracking_system_cloud_admin_ready';
 
 interface NavItem {
   id: NavSection;
@@ -167,6 +169,25 @@ export default function App() {
   const [syncError, setSyncError] = useState<string>('');
   const [cloudBooting, setCloudBooting] = useState<boolean>(isSupabaseConfigured);
   const [cloudAuthError, setCloudAuthError] = useState<string>('');
+  const [cloudSetupAllowed, setCloudSetupAllowed] = useState<boolean>(() => {
+    if (!isSupabaseConfigured) return false;
+    try {
+      if (localStorage.getItem(CLOUD_ADMIN_READY_KEY) === '1') return false;
+      if (localStorage.getItem('tracking_system_remember_email')) return false;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
+
+  const markCloudAdminReady = React.useCallback(() => {
+    setCloudSetupAllowed(false);
+    try {
+      localStorage.setItem(CLOUD_ADMIN_READY_KEY, '1');
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const refreshFromSupabase = React.useCallback(async () => {
     if (!isSupabaseConfigured) return;
@@ -219,6 +240,9 @@ export default function App() {
         return;
       }
       if (res.state) {
+        if (res.state.users.length > 0) {
+          markCloudAdminReady();
+        }
         const matched = res.state.users.find((u) => u.id === userId);
         if (!matched) {
           setCloudAuthError('تم تسجيل الدخول ولكن لا يوجد ملف صلاحيات مرتبط بهذا الحساب.');
@@ -242,6 +266,20 @@ export default function App() {
       });
     };
 
+    void checkNeedsAdminSetupSupabase().then((needsSetup) => {
+      if (cancelled || needsSetup === null) return;
+      if (!needsSetup) {
+        markCloudAdminReady();
+      } else {
+        setCloudSetupAllowed(true);
+        try {
+          localStorage.removeItem(CLOUD_ADMIN_READY_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    });
+
     void client.auth.getSession().then(({ data }) => {
       void loadAuthedSession(data.session?.user?.id || null);
     });
@@ -255,7 +293,7 @@ export default function App() {
       authSub.subscription.unsubscribe();
       if (unsubscribeRealtime) unsubscribeRealtime();
     };
-  }, []);
+  }, [markCloudAdminReady]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -345,6 +383,7 @@ export default function App() {
     setCloudAuthError('');
     const res = await signInSupabase(email, password);
     if (res.error) return { error: res.error };
+    markCloudAdminReady();
     setActiveNav('dashboard');
     return {};
   };
@@ -357,7 +396,11 @@ export default function App() {
   }) => {
     setCloudAuthError('');
     const res = await bootstrapAdminSupabase(input);
+    if (res.alreadyInitialized) {
+      markCloudAdminReady();
+    }
     if (res.error) return { error: res.error };
+    markCloudAdminReady();
     await refreshFromSupabase();
     setActiveNav('dashboard');
     return {};
@@ -820,6 +863,7 @@ export default function App() {
           onLogin={handleLogin}
           onSetupAdmin={handleSetupAdmin}
           cloudMode={isSupabaseConfigured}
+          allowAdminSetup={cloudSetupAllowed}
           authLoading={cloudBooting}
           initialError={cloudAuthError}
           onCloudLogin={handleCloudLogin}

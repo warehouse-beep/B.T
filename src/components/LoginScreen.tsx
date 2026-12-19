@@ -28,6 +28,7 @@ interface LoginScreenProps {
   onLogin: (user: AppUser) => void;
   onSetupAdmin: (input: SetupAdminInput) => void;
   cloudMode?: boolean;
+  allowAdminSetup?: boolean;
   authLoading?: boolean;
   initialError?: string;
   onCloudLogin?: (email: string, password: string) => Promise<{ error?: string }>;
@@ -43,13 +44,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onLogin,
   onSetupAdmin,
   cloudMode = false,
+  allowAdminSetup = true,
   authLoading = false,
   initialError = '',
   onCloudLogin,
   onCloudSetupAdmin,
 }) => {
   const [cloudSetupMode, setCloudSetupMode] = useState(false);
-  const isFirstSetup = cloudMode ? cloudSetupMode : users.length === 0;
+  const isFirstSetup = cloudMode ? (allowAdminSetup && cloudSetupMode) : users.length === 0;
 
   // Login state
   const [email, setEmail] = useState(() => {
@@ -69,6 +71,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   useEffect(() => {
     if (initialError) setError(initialError);
   }, [initialError]);
+
+  useEffect(() => {
+    if (!allowAdminSetup && cloudSetupMode) {
+      setCloudSetupMode(false);
+    }
+  }, [allowAdminSetup, cloudSetupMode]);
 
   // First-time Admin setup state
   const [adminName, setAdminName] = useState('');
@@ -428,7 +436,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     <ArrowLeft className="h-4 w-4" />
                   </button>
 
-                  {cloudMode && (
+                  {cloudMode && allowAdminSetup && (
                     <button
                       type="button"
                       onClick={() => {

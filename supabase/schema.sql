@@ -338,3 +338,15 @@ drop policy if exists "Read audit rooms" on public.audit_rooms;
 create policy "Read audit rooms" on public.audit_rooms for select to authenticated using (public.has_app_permission('manage_audit_rooms'));
 drop policy if exists "Manage audit rooms" on public.audit_rooms;
 create policy "Manage audit rooms" on public.audit_rooms for all to authenticated using (public.has_app_permission('manage_audit_rooms'));
+
+-- 13. Anonymous pre-login check to hide first-time admin setup once any account exists
+create or replace function public.needs_admin_setup()
+returns boolean
+language sql stable security definer
+set search_path = public
+as $$
+  select not exists (select 1 from public.profiles);
+$$;
+
+grant execute on function public.needs_admin_setup() to anon, authenticated;
+
