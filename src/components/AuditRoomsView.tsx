@@ -27,6 +27,8 @@ import { RoutingTag } from './RoutingTag';
 import { BatchQrCode } from './BatchQrCode';
 import { buildBatchQrPayload } from '../utils/scanParser';
 
+type ActionResult = { error?: string; message?: string };
+
 interface AuditRoomsViewProps {
   state: AppDatabaseState;
   currentUser: AppUser;
@@ -36,8 +38,8 @@ interface AuditRoomsViewProps {
     routingFilter?: string;
     batchCodes: string[];
     expiresAt: string;
-  }) => { error?: string; message?: string };
-  onToggleAuditRoom: (roomId: string) => { error?: string; message?: string };
+  }) => ActionResult | Promise<ActionResult>;
+  onToggleAuditRoom: (roomId: string) => ActionResult | Promise<ActionResult>;
 }
 
 const STATUS_LABEL: Record<BatchStatus, string> = {
@@ -76,6 +78,7 @@ export const AuditRoomsView: React.FC<AuditRoomsViewProps> = ({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [previewRoomId, setPreviewRoomId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   const previewRoom: AuditRoomRecord | null = previewRoomId
     ? rooms.find((r) => r.id === previewRoomId) || null
@@ -104,29 +107,35 @@ export const AuditRoomsView: React.FC<AuditRoomsViewProps> = ({
     }
   };
 
-  const handleCreate = (e: React.FormEvent) => {
+  const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const codes = batchCodesText
-      .split(/[,،\n]+/)
-      .map((c) => c.trim().toUpperCase())
-      .filter(Boolean);
-    const res = onCreateAuditRoom({
-      title,
-      inspectorName,
-      routingFilter: routingFilter.trim() || undefined,
-      batchCodes: codes,
-      expiresAt,
-    });
-    if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
-    } else {
-      setFeedback({ type: 'ok', text: res.message || 'تم إنشاء غرفة المراجعة بنجاح.' });
-      setTitle('');
-      setInspectorName('');
-      setRoutingFilter('');
-      setBatchCodesText('');
-      setExpiresAt(defaultExpiryDate(7));
-      setShowForm(false);
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const codes = batchCodesText
+        .split(/[,،\n]+/)
+        .map((c) => c.trim().toUpperCase())
+        .filter(Boolean);
+      const res = await onCreateAuditRoom({
+        title,
+        inspectorName,
+        routingFilter: routingFilter.trim() || undefined,
+        batchCodes: codes,
+        expiresAt,
+      });
+      if (res.error) {
+        setFeedback({ type: 'err', text: res.error });
+      } else {
+        setFeedback({ type: 'ok', text: res.message || 'تم إنشاء غرفة المراجعة بنجاح.' });
+        setTitle('');
+        setInspectorName('');
+        setRoutingFilter('');
+        setBatchCodesText('');
+        setExpiresAt(defaultExpiryDate(7));
+        setShowForm(false);
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -579,8 +588,22 @@ export const AuditRoomsView: React.FC<AuditRoomsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onToggleAuditRoom(room.id)}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      onClick={async () => {
+                        if (submitting) return;
+                        setSubmitting(true);
+                        try {
+                          const res = await onToggleAuditRoom(room.id);
+                          if (res.error) {
+                            setFeedback({ type: 'err', text: res.error });
+                          } else if (res.message) {
+                            setFeedback({ type: 'ok', text: res.message });
+                          }
+                        } finally {
+                          setSubmitting(false);
+                        }
+                      }}
+                      disabled={submitting}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                     >
                       <Power className="h-3.5 w-3.5" />
                       <span>{room.active ? 'إيقاف الغرفة' : 'إعادة تفعيل'}</span>

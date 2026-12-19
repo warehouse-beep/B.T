@@ -15,13 +15,15 @@ import { CameraScannerModal } from './CameraScannerModal';
 import { RoutingTag } from './RoutingTag';
 import { parseScanCode } from '../utils/scanParser';
 
+type ActionResult = { error?: string; message?: string };
+
 interface BatchesViewProps {
   state: AppDatabaseState;
   currentUser: AppUser;
   canGenealogy?: boolean;
   onOpenBatch: (batchId: string) => void;
   onOpenItem: (itemId: string) => void;
-  onMergeBatches?: (batchIds: string[], newCode: string, routing: string, reason: string) => { error?: string; message?: string };
+  onMergeBatches?: (batchIds: string[], newCode: string, routing: string, reason: string) => ActionResult | Promise<ActionResult>;
 }
 
 const STATUS_FILTERS: { id: 'all' | BatchStatus; label: string }[] = [
@@ -65,24 +67,31 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
     [uniqueRoutings]
   );
 
+  const [merging, setMerging] = useState(false);
+
   const toggleMergeSelect = (id: string) => {
     setSelectedMergeIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
   };
 
-  const handleConfirmMerge = (e: React.FormEvent) => {
+  const handleConfirmMerge = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!onMergeBatches) return;
-    const res = onMergeBatches(selectedMergeIds, mergeCode, mergeRouting || DEFAULT_ROUTING, mergeReason);
-    if (res.error) {
-      setMergeFeedback({ type: 'err', text: res.error });
-    } else {
-      setMergeFeedback({ type: 'ok', text: res.message || 'تم دمج الباتشات بنجاح.' });
-      setSelectedMergeIds([]);
-      setMergeCode('');
-      setMergeRouting('');
-      setMergeReason('');
+    if (!onMergeBatches || merging) return;
+    setMerging(true);
+    try {
+      const res = await onMergeBatches(selectedMergeIds, mergeCode, mergeRouting || DEFAULT_ROUTING, mergeReason);
+      if (res.error) {
+        setMergeFeedback({ type: 'err', text: res.error });
+      } else {
+        setMergeFeedback({ type: 'ok', text: res.message || 'تم دمج الباتشات بنجاح.' });
+        setSelectedMergeIds([]);
+        setMergeCode('');
+        setMergeRouting('');
+        setMergeReason('');
+      }
+    } finally {
+      setMerging(false);
     }
   };
 

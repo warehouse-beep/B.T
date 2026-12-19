@@ -11,15 +11,17 @@ import {
 } from '../services/dataService';
 import { RoutingTag } from './RoutingTag';
 
+type ActionResult = { error?: string; message?: string };
+
 interface ItemsViewProps {
   state: AppDatabaseState;
   currentUser: AppUser;
   selectedItemId: string | null;
   canViewFinance?: boolean;
   onSelectItem: (itemId: string | null) => void;
-  onCreateItem: (item: Omit<ItemCatalog, 'id' | 'createdAt'>) => { error?: string; message?: string };
+  onCreateItem: (item: Omit<ItemCatalog, 'id' | 'createdAt'>) => ActionResult | Promise<ActionResult>;
   onOpenBatch: (batchId: string) => void;
-  onUpdateUnitCost?: (itemId: string, unitCost: number) => { error?: string; message?: string };
+  onUpdateUnitCost?: (itemId: string, unitCost: number) => ActionResult | Promise<ActionResult>;
 }
 
 const STATUS_LABEL: Record<BatchStatus, string> = {
@@ -105,10 +107,10 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
     filteredStats[0] ||
     null;
 
-  const handleAddItem = (e: React.FormEvent) => {
+  const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
     const resolvedSku = sku.trim().toUpperCase() || generateNextItemSku(state.items);
-    const res = onCreateItem({
+    const res = await onCreateItem({
       sku: resolvedSku,
       name,
       category: category.trim() || 'عام',
@@ -408,9 +410,9 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
                       <div className="pt-1">
                         {editingCostItemId === activeStat.item.id && onUpdateUnitCost ? (
                           <form
-                            onSubmit={(e) => {
+                            onSubmit={async (e) => {
                               e.preventDefault();
-                              const res = onUpdateUnitCost(activeStat.item.id, Math.max(0, Number(costDraft) || 0));
+                              const res = await onUpdateUnitCost(activeStat.item.id, Math.max(0, Number(costDraft) || 0));
                               if (res.error) setFeedback({ type: 'err', text: res.error });
                               else setFeedback({ type: 'ok', text: res.message || 'تم تحديث تكلفة الوحدة.' });
                               setEditingCostItemId(null);

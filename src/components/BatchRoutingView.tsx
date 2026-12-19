@@ -11,10 +11,12 @@ import {
 } from '../services/dataService';
 import { RoutingTag } from './RoutingTag';
 
+type ActionResult = { error?: string; message?: string };
+
 interface BatchRoutingViewProps {
   state: AppDatabaseState;
   currentUser: AppUser;
-  onUpdateRouting: (batchIds: string[], routing: string, note?: string) => { error?: string; message?: string };
+  onUpdateRouting: (batchIds: string[], routing: string, note?: string) => ActionResult | Promise<ActionResult>;
   onOpenBatch: (batchId: string) => void;
   onOpenItem: (itemId: string) => void;
 }
@@ -97,9 +99,9 @@ export const BatchRoutingView: React.FC<BatchRoutingViewProps> = ({
     setFeedback(null);
   };
 
-  const handleSaveSingle = (e: React.FormEvent, batchId: string) => {
+  const handleSaveSingle = async (e: React.FormEvent, batchId: string) => {
     e.preventDefault();
-    const res = onUpdateRouting([batchId], editRouting, editNote);
+    const res = await onUpdateRouting([batchId], editRouting, editNote);
     if (res.error) {
       setFeedback({ type: 'err', text: res.error });
     } else {
@@ -108,9 +110,9 @@ export const BatchRoutingView: React.FC<BatchRoutingViewProps> = ({
     }
   };
 
-  const handleApplyBulk = (e: React.FormEvent) => {
+  const handleApplyBulk = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = onUpdateRouting(selectedIds, bulkRouting, bulkNote);
+    const res = await onUpdateRouting(selectedIds, bulkRouting, bulkNote);
     if (res.error) {
       setFeedback({ type: 'err', text: res.error });
     } else {
@@ -121,8 +123,8 @@ export const BatchRoutingView: React.FC<BatchRoutingViewProps> = ({
     }
   };
 
-  const handleResetSelectedToWaiting = () => {
-    const res = onUpdateRouting(selectedIds, DEFAULT_ROUTING, bulkNote || undefined);
+  const handleResetSelectedToWaiting = async () => {
+    const res = await onUpdateRouting(selectedIds, DEFAULT_ROUTING, bulkNote || undefined);
     if (res.error) {
       setFeedback({ type: 'err', text: res.error });
     } else {

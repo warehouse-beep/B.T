@@ -52,6 +52,8 @@ const STATUS_COLOR: Record<BatchStatus, string> = {
   on_hold: 'text-red-700 dark:text-red-400',
 };
 
+type ActionResult = { error?: string; message?: string };
+
 interface BatchDetailDrawerProps {
   batch: BatchRecord | null;
   item?: ItemCatalog;
@@ -65,10 +67,10 @@ interface BatchDetailDrawerProps {
   currentUser: AppUser;
   onClose: () => void;
   onToggleHold: (batchId: string, hold: boolean, reason: string) => void;
-  onUpdateRouting: (batchIds: string[], routing: string, note?: string) => { error?: string; message?: string };
+  onUpdateRouting: (batchIds: string[], routing: string, note?: string) => ActionResult | Promise<ActionResult>;
   onOpenItem: (itemId: string) => void;
-  onSplitBatch?: (batchId: string, splitQty: number, suffix: string, routing: string, reason: string) => { error?: string; message?: string };
-  onAllocateBatch?: (batchId: string, qty: number, workOrderCode: string) => { error?: string; message?: string };
+  onSplitBatch?: (batchId: string, splitQty: number, suffix: string, routing: string, reason: string) => ActionResult | Promise<ActionResult>;
+  onAllocateBatch?: (batchId: string, qty: number, workOrderCode: string) => ActionResult | Promise<ActionResult>;
   onOpenTraceability?: (batchId: string) => void;
   onSelectBatch?: (batchId: string) => void;
 }
@@ -139,10 +141,10 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
     setShowHoldForm(false);
   };
 
-  const handleSubmitAllocate = (e: React.FormEvent) => {
+  const handleSubmitAllocate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!onAllocateBatch) return;
-    const res = onAllocateBatch(batch.id, Number(allocQty) || 0, allocOrder);
+    const res = await onAllocateBatch(batch.id, Number(allocQty) || 0, allocOrder);
     if (res.error) {
       setActionFeedback({ type: 'err', text: res.error });
     } else {
@@ -153,10 +155,10 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
     }
   };
 
-  const handleSubmitSplit = (e: React.FormEvent) => {
+  const handleSubmitSplit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!onSplitBatch) return;
-    const res = onSplitBatch(batch.id, Number(splitQty) || 0, splitSuffix, splitRouting, splitReason);
+    const res = await onSplitBatch(batch.id, Number(splitQty) || 0, splitSuffix, splitRouting, splitReason);
     if (res.error) {
       setActionFeedback({ type: 'err', text: res.error });
     } else {
@@ -577,10 +579,14 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
             )}
             {canRoute && editingRouting && (
               <form
-                onSubmit={(e) => {
+                onSubmit={async (e) => {
                   e.preventDefault();
-                  onUpdateRouting([batch.id], routingDraft, routingNoteDraft);
-                  setEditingRouting(false);
+                  const res = await onUpdateRouting([batch.id], routingDraft, routingNoteDraft);
+                  if (res.error) {
+                    setActionFeedback({ type: 'err', text: res.error });
+                  } else {
+                    setEditingRouting(false);
+                  }
                 }}
                 className="no-print mt-3 space-y-2.5"
               >

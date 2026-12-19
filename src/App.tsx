@@ -49,6 +49,7 @@ import {
   createId,
   generateNextItemSku,
   getBatchRouting,
+  getBlastRadius,
   hasPermission,
   loadSessionUserId,
   loadState,
@@ -93,19 +94,27 @@ import { getSupabaseClient, isSupabaseConfigured } from './lib/supabaseClient';
 import {
   bootstrapAdminSupabase,
   checkNeedsAdminSetupSupabase,
+  dbAllocateBatch,
   dbChangeUserRole,
+  dbCreateAuditRoom,
   dbCreateIssue,
   dbCreateItem,
   dbCreateUser,
   dbCreateWorkOrder,
+  dbMergeBatches,
   dbRecordManufacturing,
   dbRecordPackaging,
   dbRecordReceiving,
+  dbReleaseStopShip,
   dbResolveIssue,
+  dbSplitBatch,
+  dbToggleAuditRoom,
   dbToggleBatchHold,
   dbTogglePermission,
   dbToggleUserActive,
+  dbTriggerStopShip,
   dbUpdateBatchesRouting,
+  dbUpdateItemUnitCost,
   fetchSupabaseDatabaseState,
   signInSupabase,
   signOutSupabase,
@@ -169,6 +178,7 @@ export default function App() {
   const [syncError, setSyncError] = useState<string>('');
   const [cloudBooting, setCloudBooting] = useState<boolean>(isSupabaseConfigured);
   const [cloudAuthError, setCloudAuthError] = useState<string>('');
+  const activeCloudMutationsRef = React.useRef(0);
   const [cloudSetupAllowed, setCloudSetupAllowed] = useState<boolean>(() => {
     if (!isSupabaseConfigured) return false;
     try {
@@ -258,8 +268,9 @@ export default function App() {
       setCloudBooting(false);
 
       unsubscribeRealtime = subscribeToSupabaseChanges(() => {
+        if (activeCloudMutationsRef.current > 0) return;
         void fetchSupabaseDatabaseState().then((latest) => {
-          if (!cancelled && latest.state) {
+          if (!cancelled && latest.state && activeCloudMutationsRef.current === 0) {
             setState(latest.state);
           }
         });
@@ -442,84 +453,109 @@ export default function App() {
   };
 
   const runCloudMutation = (task: Promise<{ error?: string }>) => {
-    void task.then((res) => {
+    activeCloudMutationsRef.current += 1;
+    void task
+      .then(async (res) => {
+        if (res.error) {
+          setSyncError(res.error);
+        } else {
+          setSyncError('');
+        }
+        await refreshFromSupabase();
+      })
+      .finally(() => {
+        activeCloudMutationsRef.current = Math.max(0, activeCloudMutationsRef.current - 1);
+      });
+  };
+
+  const runAwaitedCloudMutation = async (
+    task: Promise<{ error?: string; message?: string }>
+  ): Promise<{ error?: string; message?: string }> => {
+    activeCloudMutationsRef.current += 1;
+    try {
+      const res = await task;
       if (res.error) {
         setSyncError(res.error);
-      } else {
-        setSyncError('');
+        await refreshFromSupabase();
+        return { error: res.error };
       }
-      void refreshFromSupabase();
-    });
+      setSyncError('');
+      await refreshFromSupabase();
+      return { message: res.message };
+    } finally {
+      activeCloudMutationsRef.current = Math.max(0, activeCloudMutationsRef.current - 1);
+    }
   };
 
-  const handleReceivingSubmit = (input: AddReceivingInput) => {
+  const handleReceivingSubmit = async (input: AddReceivingInput): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
     const result = recordReceiving(state, currentUser, input);
-    if (!result.error) {
-      setState(result.nextState);
-      if (isSupabaseConfigured) {
-        runCloudMutation(dbRecordReceiving(currentUser, input));
-      }
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured) {
+      return runAwaitedCloudMutation(dbRecordReceiving(currentUser, input));
     }
-    return { error: result.error, message: result.message };
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleManufacturingSubmit = (input: AddManufacturingInput) => {
+  const handleManufacturingSubmit = async (input: AddManufacturingInput): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
     const batch = state.batches.find((b) => b.id === input.batchId);
     const result = recordManufacturing(state, currentUser, input);
-    if (!result.error) {
-      setState(result.nextState);
-      if (isSupabaseConfigured && batch) {
-        runCloudMutation(dbRecordManufacturing(currentUser, batch, input));
-      }
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured) {
+      if (!batch) return { error: 'الباتش المحدد غير موجود.' };
+      return runAwaitedCloudMutation(dbRecordManufacturing(currentUser, batch, input));
     }
-    return { error: result.error, message: result.message };
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handlePackagingSubmit = (input: AddPackagingInput) => {
+  const handlePackagingSubmit = async (input: AddPackagingInput): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
     const batch = state.batches.find((b) => b.id === input.batchId);
     const wo = state.workOrders.find(
       (w) => w.orderCode.toUpperCase() === input.workOrderCode.trim().toUpperCase()
     );
     const result = recordPackaging(state, currentUser, input);
-    if (!result.error) {
-      setState(result.nextState);
-      if (isSupabaseConfigured && batch) {
-        runCloudMutation(dbRecordPackaging(currentUser, batch, wo, input));
-      }
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured) {
+      if (!batch) return { error: 'الباتش المحدد غير موجود.' };
+      return runAwaitedCloudMutation(dbRecordPackaging(currentUser, batch, wo, input));
     }
-    return { error: result.error, message: result.message };
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleCreateItem = (item: Omit<ItemCatalog, 'id' | 'createdAt'>) => {
+  const handleCreateItem = async (item: Omit<ItemCatalog, 'id' | 'createdAt'>): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
     const resolvedItem: Omit<ItemCatalog, 'id' | 'createdAt'> = {
       ...item,
       sku: item.sku.trim().toUpperCase() || generateNextItemSku(state.items),
     };
     const result = createCatalogItem(state, currentUser, resolvedItem);
-    if (!result.error) {
-      setState(result.nextState);
-      if (isSupabaseConfigured) {
-        runCloudMutation(dbCreateItem(currentUser, resolvedItem));
-      }
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured) {
+      return runAwaitedCloudMutation(dbCreateItem(currentUser, resolvedItem));
     }
-    return { error: result.error, message: result.message };
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleUpdateRouting = (batchIds: string[], routing: string, note?: string) => {
+  const handleUpdateRouting = async (
+    batchIds: string[],
+    routing: string,
+    note?: string
+  ): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
     const batchCodes = state.batches.filter((b) => batchIds.includes(b.id)).map((b) => b.batchCode);
     const result = updateBatchesRouting(state, currentUser, batchIds, routing, note);
-    if (!result.error) {
-      setState(result.nextState);
-      if (isSupabaseConfigured) {
-        runCloudMutation(dbUpdateBatchesRouting(currentUser, batchIds, batchCodes, routing, note));
-      }
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured) {
+      return runAwaitedCloudMutation(dbUpdateBatchesRouting(currentUser, batchIds, batchCodes, routing, note));
     }
-    return { error: result.error, message: result.message };
+    setState(result.nextState);
+    return { message: result.message };
   };
 
   const handleOpenItem = (itemId: string) => {
@@ -534,77 +570,135 @@ export default function App() {
     setActiveNav('traceability');
   };
 
-  const handleSplitBatch = (
+  const handleSplitBatch = async (
     batchId: string,
     splitQty: number,
     suffix: string,
     routing: string,
     reason: string
-  ) => {
+  ): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const source = state.batches.find((b) => b.id === batchId);
     const result = splitBatchRecord(state, currentUser, batchId, splitQty, suffix, routing, reason);
-    if (!result.error) setState(result.nextState);
-    return { error: result.error, message: result.message };
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured && source) {
+      return runAwaitedCloudMutation(dbSplitBatch(currentUser, source, splitQty, suffix, routing, reason));
+    }
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleMergeBatches = (
+  const handleMergeBatches = async (
     batchIds: string[],
     newCode: string,
     routing: string,
     reason: string
-  ) => {
+  ): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const uniqueIds = Array.from(new Set(batchIds));
+    const sources = state.batches.filter((b) => uniqueIds.includes(b.id));
     const result = mergeBatchRecords(state, currentUser, batchIds, newCode, routing, reason);
-    if (!result.error) setState(result.nextState);
-    return { error: result.error, message: result.message };
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured) {
+      return runAwaitedCloudMutation(dbMergeBatches(currentUser, sources, newCode, routing, reason));
+    }
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleAllocateBatch = (batchId: string, qty: number, workOrderCode: string) => {
+  const handleAllocateBatch = async (
+    batchId: string,
+    qty: number,
+    workOrderCode: string
+  ): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const batch = state.batches.find((b) => b.id === batchId);
     const result = allocateBatchToOrder(state, currentUser, batchId, qty, workOrderCode);
-    if (!result.error) setState(result.nextState);
-    return { error: result.error, message: result.message };
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured && batch) {
+      return runAwaitedCloudMutation(dbAllocateBatch(currentUser, batch, qty, workOrderCode));
+    }
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleUpdateUnitCost = (itemId: string, unitCost: number) => {
+  const handleUpdateUnitCost = async (
+    itemId: string,
+    unitCost: number
+  ): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const item = state.items.find((i) => i.id === itemId);
     const result = updateItemUnitCost(state, currentUser, itemId, unitCost);
-    if (!result.error) setState(result.nextState);
-    return { error: result.error, message: result.message };
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured && item) {
+      return runAwaitedCloudMutation(dbUpdateItemUnitCost(currentUser, item, unitCost));
+    }
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleTriggerStopShip = (batchId: string, reason: string) => {
+  const handleTriggerStopShip = async (
+    batchId: string,
+    reason: string
+  ): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const blast = getBlastRadius(state, batchId);
     const result = triggerEmergencyStopShip(state, currentUser, batchId, reason);
-    if (!result.error) setState(result.nextState);
-    return { error: result.error, message: result.message };
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured && blast) {
+      return runAwaitedCloudMutation(
+        dbTriggerStopShip(currentUser, blast.rootBatch, blast.affectedBatches, reason, blast.totalValueAtRisk)
+      );
+    }
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleReleaseStopShip = (stopOrderId: string, note: string) => {
+  const handleReleaseStopShip = async (
+    stopOrderId: string,
+    note: string
+  ): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const order = (state.stopShipOrders || []).find((s) => s.id === stopOrderId);
     const result = releaseEmergencyStopShip(state, currentUser, stopOrderId, note);
-    if (!result.error) setState(result.nextState);
-    return { error: result.error, message: result.message };
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured && order) {
+      const affectedIdSet = new Set(order.affectedBatchIds);
+      const affectedBatches = state.batches.filter((b) => affectedIdSet.has(b.id));
+      return runAwaitedCloudMutation(dbReleaseStopShip(currentUser, order, affectedBatches, note));
+    }
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleCreateAuditRoom = (input: {
+  const handleCreateAuditRoom = async (input: {
     title: string;
     inspectorName: string;
     routingFilter?: string;
     batchCodes: string[];
     expiresAt: string;
-  }) => {
+  }): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
     const result = createAuditRoomRecord(state, currentUser, input);
-    if (!result.error) setState(result.nextState);
-    return { error: result.error, message: result.message };
+    if (result.error) return { error: result.error };
+    const createdRoom = result.nextState.auditRooms?.[0];
+    if (isSupabaseConfigured && createdRoom) {
+      return runAwaitedCloudMutation(dbCreateAuditRoom(currentUser, createdRoom));
+    }
+    setState(result.nextState);
+    return { message: result.message };
   };
 
-  const handleToggleAuditRoom = (roomId: string) => {
+  const handleToggleAuditRoom = async (roomId: string): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const room = (state.auditRooms || []).find((r) => r.id === roomId);
     const result = toggleAuditRoomActive(state, currentUser, roomId);
-    if (!result.error) setState(result.nextState);
-    return { error: result.error, message: result.message };
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured && room) {
+      return runAwaitedCloudMutation(dbToggleAuditRoom(currentUser, room));
+    }
+    setState(result.nextState);
+    return { message: result.message };
   };
 
   const handleToggleHold = (batchId: string, hold: boolean, reason: string) => {

@@ -21,13 +21,15 @@ import {
 import { RoutingTag } from './RoutingTag';
 import { BatchQrCode } from './BatchQrCode';
 
+type ActionResult = { error?: string; message?: string };
+
 interface TraceabilityAndRecallViewProps {
   state: AppDatabaseState;
   currentUser: AppUser;
   initialBatchId?: string | null;
   onOpenBatch: (batchId: string) => void;
-  onTriggerStopShip: (batchId: string, reason: string) => { error?: string; message?: string };
-  onReleaseStopShip: (stopOrderId: string, note: string) => { error?: string; message?: string };
+  onTriggerStopShip: (batchId: string, reason: string) => ActionResult | Promise<ActionResult>;
+  onReleaseStopShip: (stopOrderId: string, note: string) => ActionResult | Promise<ActionResult>;
 }
 
 export const TraceabilityAndRecallView: React.FC<TraceabilityAndRecallViewProps> = ({
@@ -46,6 +48,7 @@ export const TraceabilityAndRecallView: React.FC<TraceabilityAndRecallViewProps>
   const [stopReason, setStopReason] = useState('');
   const [showStopForm, setShowStopForm] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [submittingStop, setSubmittingStop] = useState(false);
 
   const effectiveBatchId = state.batches.some((b) => b.id === selectedBatchId)
     ? selectedBatchId
@@ -72,16 +75,21 @@ export const TraceabilityAndRecallView: React.FC<TraceabilityAndRecallViewProps>
     setFeedback({ type: 'ok', text: 'تم استخراج تقرير محاكاة الاستدعاء الكامل ونطاق انتشار الخطر.' });
   };
 
-  const handleStopShipSubmit = (e: React.FormEvent) => {
+  const handleStopShipSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectiveBatchId) return;
-    const res = onTriggerStopShip(effectiveBatchId, stopReason);
-    if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
-    } else {
-      setFeedback({ type: 'ok', text: res.message || 'تم تجميد الباتشات المرتبطة.' });
-      setStopReason('');
-      setShowStopForm(false);
+    if (!effectiveBatchId || submittingStop) return;
+    setSubmittingStop(true);
+    try {
+      const res = await onTriggerStopShip(effectiveBatchId, stopReason);
+      if (res.error) {
+        setFeedback({ type: 'err', text: res.error });
+      } else {
+        setFeedback({ type: 'ok', text: res.message || 'تم تجميد الباتشات المرتبطة.' });
+        setStopReason('');
+        setShowStopForm(false);
+      }
+    } finally {
+      setSubmittingStop(false);
     }
   };
 
@@ -251,10 +259,17 @@ export const TraceabilityAndRecallView: React.FC<TraceabilityAndRecallViewProps>
                 {canStopShip && (
                   <button
                     type="button"
-                    onClick={() => {
-                      const res = onReleaseStopShip(ord.id, 'تم الفحص والتحقق ورفع إيقاف الشحن');
-                      setFeedback(res.error ? { type: 'err', text: res.error } : { type: 'ok', text: res.message || '' });
+                    onClick={async () => {
+                      if (submittingStop) return;
+                      setSubmittingStop(true);
+                      try {
+                        const res = await onReleaseStopShip(ord.id, 'تم الفحص والتحقق ورفع إيقاف الشحن');
+                        setFeedback(res.error ? { type: 'err', text: res.error } : { type: 'ok', text: res.message || '' });
+                      } finally {
+                        setSubmittingStop(false);
+                      }
                     }}
+                    disabled={submittingStop}
                     className="no-print inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />

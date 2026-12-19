@@ -25,14 +25,16 @@ import { RoutingTag } from './RoutingTag';
 import { SearchableItemSelect } from './SearchableItemSelect';
 import { parseScanCode } from '../utils/scanParser';
 
+type ActionResult = { error?: string; message?: string };
+
 interface StageFormProps {
   stage: 'receiving' | 'manufacturing' | 'packaging';
   state: AppDatabaseState;
   currentUser: AppUser;
-  onReceivingSubmit: (input: AddReceivingInput) => { error?: string; message?: string };
-  onManufacturingSubmit: (input: AddManufacturingInput) => { error?: string; message?: string };
-  onPackagingSubmit: (input: AddPackagingInput) => { error?: string; message?: string };
-  onCreateItem: (item: Omit<ItemCatalog, 'id' | 'createdAt'>) => { error?: string; message?: string };
+  onReceivingSubmit: (input: AddReceivingInput) => ActionResult | Promise<ActionResult>;
+  onManufacturingSubmit: (input: AddManufacturingInput) => ActionResult | Promise<ActionResult>;
+  onPackagingSubmit: (input: AddPackagingInput) => ActionResult | Promise<ActionResult>;
+  onCreateItem: (item: Omit<ItemCatalog, 'id' | 'createdAt'>) => ActionResult | Promise<ActionResult>;
   onOpenBatch: (batchId: string) => void;
 }
 
@@ -63,6 +65,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const canCreateItem = hasPermission(currentUser, state.rolePermissions, 'create_item');
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [showNewItem, setShowNewItem] = useState(false);
   const [scannerTarget, setScannerTarget] = useState<null | 'batch' | 'work_order'>(null);
 
@@ -134,86 +137,114 @@ export const StageFormsView: React.FC<StageFormProps> = ({
 
   const recentStageMovements = state.movements.filter((m) => m.stage === stage).slice(0, 10);
 
-  const handleRecSubmit = (e: React.FormEvent) => {
+  const handleRecSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = onReceivingSubmit({
-      itemId: effectiveRecItemId,
-      batchCode: recBatchCode,
-      quantity: Number(recQty),
-      supplier: recSupplier,
-      warehouseLocation: recLocation,
-      referenceNo: recRef,
-      shift: recShift,
-      productionDate: recProdDate,
-      expiryDate: recExpiryDate,
-      notes: recNotes,
-    });
-    if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
-    } else {
-      setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
-      setRecQty('');
-      setRecRef('');
-      setRecNotes('');
-      setRecBatchCode('');
+    if (submitting) return;
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await onReceivingSubmit({
+        itemId: effectiveRecItemId,
+        batchCode: recBatchCode,
+        quantity: Number(recQty),
+        supplier: recSupplier,
+        warehouseLocation: recLocation,
+        referenceNo: recRef,
+        shift: recShift,
+        productionDate: recProdDate,
+        expiryDate: recExpiryDate,
+        notes: recNotes,
+      });
+      if (res.error) {
+        setFeedback({ type: 'err', text: res.error });
+      } else {
+        setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
+        setRecQty('');
+        setRecRef('');
+        setRecNotes('');
+        setRecBatchCode('');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  const handleMfgSubmit = (e: React.FormEvent) => {
+  const handleMfgSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = onManufacturingSubmit({
-      batchId: effectiveMfgBatchId,
-      quantity: Number(mfgQty),
-      lineName: mfgLine,
-      shift: mfgShift,
-      notes: mfgNotes,
-    });
-    if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
-    } else {
-      setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
-      setMfgQty('');
-      setMfgNotes('');
+    if (submitting) return;
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await onManufacturingSubmit({
+        batchId: effectiveMfgBatchId,
+        quantity: Number(mfgQty),
+        lineName: mfgLine,
+        shift: mfgShift,
+        notes: mfgNotes,
+      });
+      if (res.error) {
+        setFeedback({ type: 'err', text: res.error });
+      } else {
+        setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
+        setMfgQty('');
+        setMfgNotes('');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  const handlePkgSubmit = (e: React.FormEvent) => {
+  const handlePkgSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = onPackagingSubmit({
-      batchId: effectivePkgBatchId,
-      workOrderCode: pkgWoCode,
-      quantity: Number(pkgQty),
-      lineName: pkgLine,
-      shift: pkgShift,
-      notes: pkgNotes,
-    });
-    if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
-    } else {
-      setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
-      setPkgQty('');
-      setPkgNotes('');
+    if (submitting) return;
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      const res = await onPackagingSubmit({
+        batchId: effectivePkgBatchId,
+        workOrderCode: pkgWoCode,
+        quantity: Number(pkgQty),
+        lineName: pkgLine,
+        shift: pkgShift,
+        notes: pkgNotes,
+      });
+      if (res.error) {
+        setFeedback({ type: 'err', text: res.error });
+      } else {
+        setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
+        setPkgQty('');
+        setPkgNotes('');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  const handleNewItemSubmit = (e: React.FormEvent) => {
+  const handleNewItemSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const resolvedSku = newSku.trim().toUpperCase() || generateNextItemSku(state.items);
-    const res = onCreateItem({
-      sku: resolvedSku,
-      name: newName,
-      category: newCategory,
-      unit: newUnit,
-      shelfLifeDays: Number(newShelfLife) || 365,
-      minAlertQty: Number(newMinAlert) || 0,
-    });
-    if (res.error) {
-      setFeedback({ type: 'err', text: res.error });
-    } else {
-      setFeedback({ type: 'ok', text: res.message || `تم إضافة الصنف بكود ${resolvedSku}.` });
-      setNewSku('');
-      setNewName('');
-      setShowNewItem(false);
+    if (submitting) return;
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      const resolvedSku = newSku.trim().toUpperCase() || generateNextItemSku(state.items);
+      const res = await onCreateItem({
+        sku: resolvedSku,
+        name: newName,
+        category: newCategory,
+        unit: newUnit,
+        shelfLifeDays: Number(newShelfLife) || 365,
+        minAlertQty: Number(newMinAlert) || 0,
+      });
+      if (res.error) {
+        setFeedback({ type: 'err', text: res.error });
+      } else {
+        setFeedback({ type: 'ok', text: res.message || `تم إضافة الصنف بكود ${resolvedSku}.` });
+        setNewSku('');
+        setNewName('');
+        setShowNewItem(false);
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -660,9 +691,10 @@ export const StageFormsView: React.FC<StageFormProps> = ({
 
               <button
                 type="submit"
-                className="min-h-[46px] w-full rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#115E59]"
+                disabled={submitting}
+                className="min-h-[46px] w-full rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#115E59] disabled:opacity-60"
               >
-                حفظ وإضافة الباتش المستلم
+                {submitting ? 'جاري الحفظ والتأكيد...' : 'حفظ وإضافة الباتش المستلم'}
               </button>
             </form>
           ) : stage === 'manufacturing' ? (
@@ -791,9 +823,10 @@ export const StageFormsView: React.FC<StageFormProps> = ({
 
               <button
                 type="submit"
-                className="min-h-[46px] w-full rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#115E59]"
+                disabled={submitting || mfgEligible.length === 0}
+                className="min-h-[46px] w-full rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#115E59] disabled:opacity-60"
               >
-                تسجيل الكمية المصنّعة
+                {submitting ? 'جاري الحفظ والتأكيد...' : 'تسجيل الكمية المصنّعة'}
               </button>
             </form>
           ) : (
@@ -939,10 +972,10 @@ export const StageFormsView: React.FC<StageFormProps> = ({
 
               <button
                 type="submit"
-                disabled={pkgEligible.length === 0}
+                disabled={submitting || pkgEligible.length === 0}
                 className="min-h-[46px] w-full rounded-lg bg-[#0F766E] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#115E59] disabled:opacity-50"
               >
-                اعتماد الصرف وربطه بأمر الشغل
+                {submitting ? 'جاري الحفظ والتأكيد...' : 'اعتماد الصرف وربطه بأمر الشغل'}
               </button>
             </form>
           )}

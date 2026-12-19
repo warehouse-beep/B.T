@@ -191,7 +191,10 @@ create policy "Update items" on public.items for update to authenticated using (
 drop policy if exists "Read batches" on public.batches;
 create policy "Read batches" on public.batches for select to authenticated using (true);
 drop policy if exists "Receiving insert batches" on public.batches;
-create policy "Receiving insert batches" on public.batches for insert to authenticated with check (public.has_app_permission('create_receiving'));
+create policy "Receiving insert batches" on public.batches for insert to authenticated with check (
+  public.has_app_permission('create_receiving')
+  or public.has_app_permission('manage_batch_genealogy')
+);
 drop policy if exists "Authorized update batches" on public.batches;
 create policy "Authorized update batches" on public.batches for update to authenticated using (
   public.has_app_permission('create_receiving')
@@ -199,6 +202,9 @@ create policy "Authorized update batches" on public.batches for update to authen
   or public.has_app_permission('create_packaging')
   or public.has_app_permission('manage_batch_routing')
   or public.has_app_permission('toggle_quality_hold')
+  or public.has_app_permission('manage_batch_genealogy')
+  or public.has_app_permission('manage_allocations')
+  or public.has_app_permission('trigger_stop_ship')
 );
 
 drop policy if exists "Read movements" on public.stage_movements;
@@ -213,7 +219,9 @@ create policy "Insert movements by stage permission" on public.stage_movements f
 drop policy if exists "Read work orders" on public.work_orders;
 create policy "Read work orders" on public.work_orders for select to authenticated using (true);
 drop policy if exists "Manage work orders" on public.work_orders;
-create policy "Manage work orders" on public.work_orders for all to authenticated using (public.has_app_permission('manage_work_orders'));
+create policy "Manage work orders" on public.work_orders for all to authenticated
+  using (public.has_app_permission('manage_work_orders') or public.has_app_permission('create_packaging'))
+  with check (public.has_app_permission('manage_work_orders') or public.has_app_permission('create_packaging'));
 
 drop policy if exists "Read issues" on public.workflow_issues;
 create policy "Read issues" on public.workflow_issues for select to authenticated using (true);
@@ -349,4 +357,322 @@ as $$
 $$;
 
 grant execute on function public.needs_admin_setup() to anon, authenticated;
+
+-- 14. Enterprise permissions seed, realtime tables, and atomic stage RPC transactions
+insert into public.role_permissions (role, permission_key) values
+  ('general_supervisor', 'manage_batch_genealogy'),
+  ('general_supervisor', 'manage_allocations'),
+  ('general_supervisor', 'trigger_stop_ship'),
+  ('general_supervisor', 'manage_audit_rooms'),
+  ('system_admin', 'manage_batch_genealogy'),
+  ('system_admin', 'manage_allocations'),
+  ('system_admin', 'trigger_stop_ship'),
+  ('system_admin', 'view_financial_impact'),
+  ('system_admin', 'manage_audit_rooms')
+on conflict do nothing;
+
+do $$ begin
+  alter publication supabase_realtime add table public.stop_ship_orders;
+exception when duplicate_object then null; end $$;
+do $$ begin
+  alter publication supabase_realtime add table public.audit_rooms;
+exception when duplicate_object then null; end $$;
+
+-- Atomic Receiving transaction
+create or replace function public.record_receiving_tx(
+  p_batch_code text,
+  p_item_id uuid,
+  p_supplier text,
+  p_warehouse_location text,
+  p_quantity numeric,
+  p_production_date date,
+  p_expiry_date date,
+  p_shift text default null,
+  p_reference_no text default null,
+  p_notes text default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_code text := upper(trim(coalesce(p_batch_code, '')));
+  v_existing public.batches%rowtype;
+  v_batch_id uuid;
+  v_is_existing boolean := false;
+  v_item_name text;
+begin
+  if v_uid is null or not public.has_app_permission('create_receiving') then
+    raise exception 'ليس لديك صلاحية تسجيل الاستلام.';
+  end if;
+  if v_code = '' then
+    raise exception 'يرجى إدخال رقم الباتش.';
+  end if;
+  if p_quantity is null or p_quantity <= 0 then
+    raise exception 'يجب أن تكون الكمية المستلمة أكبر من صفر.';
+  end if;
+
+  select name into v_item_name from public.items where id = p_item_id;
+  if v_item_name is null then
+    raise exception 'الصنف المختار غير موجود.';
+  end if;
+
+  select * into v_existing from public.batches where upper(batch_code) = v_code for update;
+  if found then
+    if v_existing.item_id <> p_item_id then
+      raise exception 'رقم الباتش مستخدم بالفعل لصنف آخر.';
+    end if;
+    v_is_existing := true;
+    v_batch_id := v_existing.id;
+    update public.batches
+    set received_qty = round((received_qty + p_quantity)::numeric, 2),
+        warehouse_location = coalesce(nullif(trim(p_warehouse_location), ''), warehouse_location),
+        updated_at = now()
+    where id = v_batch_id;
+  else
+    insert into public.batches (
+      batch_code, item_id, supplier, warehouse_location,
+      received_qty, manufactured_qty, packaged_qty, status, routing,
+      production_date, expiry_date
+    ) values (
+      v_code,
+      p_item_id,
+      coalesce(nullif(trim(p_supplier), ''), 'مورد معتمد'),
+      coalesce(nullif(trim(p_warehouse_location), ''), 'منطقة الاستلام الرئيسية'),
+      round(p_quantity::numeric, 2),
+      0,
+      0,
+      'received',
+      'WAITING',
+      p_production_date,
+      p_expiry_date
+    )
+    returning id into v_batch_id;
+  end if;
+
+  insert into public.stage_movements (
+    batch_id, item_id, stage, quantity, shift, reference_no, notes, performed_by
+  ) values (
+    v_batch_id,
+    p_item_id,
+    'receiving',
+    round(p_quantity::numeric, 2),
+    nullif(trim(coalesce(p_shift, '')), ''),
+    nullif(trim(coalesce(p_reference_no, '')), ''),
+    nullif(trim(coalesce(p_notes, '')), ''),
+    v_uid
+  );
+
+  insert into public.audit_logs (actor_id, action, entity_type, entity_ref, details)
+  values (
+    v_uid,
+    case when v_is_existing then 'إضافة كمية مستلمة لباتش قائم' else 'تسجيل استلام باتش جديد' end,
+    'batch',
+    v_code,
+    format('استلام كمية %s من %s', round(p_quantity::numeric, 2), v_item_name)
+  );
+
+  return jsonb_build_object('batch_id', v_batch_id, 'batch_code', v_code);
+end;
+$$;
+
+-- Atomic Manufacturing transaction
+create or replace function public.record_manufacturing_tx(
+  p_batch_id uuid,
+  p_quantity numeric,
+  p_line_name text,
+  p_shift text,
+  p_notes text default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_batch public.batches%rowtype;
+  v_new_mfg numeric;
+  v_next_status text;
+begin
+  if v_uid is null or not public.has_app_permission('create_manufacturing') then
+    raise exception 'ليس لديك صلاحية تسجيل التصنيع.';
+  end if;
+  if p_quantity is null or p_quantity <= 0 then
+    raise exception 'يجب أن تكون الكمية المصنعة أكبر من صفر.';
+  end if;
+
+  select * into v_batch from public.batches where id = p_batch_id for update;
+  if not found then
+    raise exception 'الباتش المحدد غير موجود.';
+  end if;
+  if v_batch.status = 'on_hold' then
+    raise exception 'هذا الباتش موقوف للجودة ولا يمكن التصنيع عليه حالياً.';
+  end if;
+
+  v_new_mfg := round((v_batch.manufactured_qty + p_quantity)::numeric, 2);
+  v_next_status := case
+    when v_batch.packaged_qty >= v_new_mfg and v_new_mfg > 0 then 'completed'
+    when v_batch.packaged_qty > 0 then 'packaging'
+    else 'manufacturing'
+  end;
+
+  update public.batches
+  set manufactured_qty = v_new_mfg,
+      status = v_next_status,
+      updated_at = now()
+  where id = v_batch.id;
+
+  insert into public.stage_movements (
+    batch_id, item_id, stage, quantity, line_name, shift, notes, performed_by
+  ) values (
+    v_batch.id,
+    v_batch.item_id,
+    'manufacturing',
+    round(p_quantity::numeric, 2),
+    coalesce(nullif(trim(p_line_name), ''), 'خط التصنيع الرئيسي'),
+    nullif(trim(coalesce(p_shift, '')), ''),
+    nullif(trim(coalesce(p_notes, '')), ''),
+    v_uid
+  );
+
+  if v_batch.received_qty > 0 and (v_new_mfg > v_batch.received_qty * 1.02 or v_new_mfg < v_batch.received_qty * 0.85) then
+    insert into public.workflow_issues (batch_id, title, description, severity, status, reported_by)
+    values (
+      v_batch.id,
+      format('فارق كمية في التصنيع للباتش %s', v_batch.batch_code),
+      format('الكمية المستلمة %s مقابل المصنّع التراكمي %s.', v_batch.received_qty, v_new_mfg),
+      case when v_new_mfg > v_batch.received_qty * 1.02 then 'high' else 'medium' end,
+      'open',
+      v_uid
+    );
+  end if;
+
+  insert into public.audit_logs (actor_id, action, entity_type, entity_ref, details)
+  values (
+    v_uid,
+    'تسجيل كمية تصنيع',
+    'movement',
+    v_batch.batch_code,
+    format('تصنيع %s على %s (%s)', round(p_quantity::numeric, 2), coalesce(nullif(trim(p_line_name), ''), 'خط التصنيع الرئيسي'), coalesce(p_shift, ''))
+  );
+
+  return jsonb_build_object('batch_id', v_batch.id, 'manufactured_qty', v_new_mfg);
+end;
+$$;
+
+-- Atomic Packaging & Work Order transaction
+create or replace function public.record_packaging_tx(
+  p_batch_id uuid,
+  p_work_order_code text,
+  p_quantity numeric,
+  p_line_name text default null,
+  p_shift text default null,
+  p_notes text default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_batch public.batches%rowtype;
+  v_wo public.work_orders%rowtype;
+  v_wo_code text := upper(trim(coalesce(p_work_order_code, '')));
+  v_avail numeric;
+  v_new_pkg numeric;
+  v_next_status text;
+  v_next_fulfilled numeric;
+  v_clean_line text := coalesce(nullif(trim(p_line_name), ''), 'خط التعبئة الرئيسي');
+begin
+  if v_uid is null or not public.has_app_permission('create_packaging') then
+    raise exception 'ليس لديك صلاحية صرف وتعبئة الباتشات.';
+  end if;
+  if v_wo_code = '' then
+    raise exception 'يجب ربط عملية الصرف برقم أمر الشغل.';
+  end if;
+  if p_quantity is null or p_quantity <= 0 then
+    raise exception 'يجب أن تكون الكمية المنصرفة أكبر من صفر.';
+  end if;
+
+  select * into v_batch from public.batches where id = p_batch_id for update;
+  if not found then
+    raise exception 'الباتش المحدد غير موجود.';
+  end if;
+  if v_batch.status = 'on_hold' then
+    raise exception 'محظور أمنياً: هذا الباتش موقوف للجودة حالياً.';
+  end if;
+  if v_batch.manufactured_qty <= 0 then
+    raise exception 'لا يمكن الصرف قبل تسجيل الكمية المصنعة من مهندس التصنيع.';
+  end if;
+
+  v_avail := round((v_batch.manufactured_qty - v_batch.packaged_qty)::numeric, 2);
+  if p_quantity > v_avail then
+    raise exception 'الكمية المطلوبة تتجاوز الرصيد المتاح للتعبئة.';
+  end if;
+
+  v_new_pkg := round((v_batch.packaged_qty + p_quantity)::numeric, 2);
+  v_next_status := case when v_new_pkg >= v_batch.manufactured_qty then 'completed' else 'packaging' end;
+
+  update public.batches
+  set packaged_qty = v_new_pkg,
+      status = v_next_status,
+      updated_at = now()
+  where id = v_batch.id;
+
+  insert into public.stage_movements (
+    batch_id, item_id, stage, quantity, work_order_code, line_name, shift, notes, performed_by
+  ) values (
+    v_batch.id,
+    v_batch.item_id,
+    'packaging',
+    round(p_quantity::numeric, 2),
+    v_wo_code,
+    v_clean_line,
+    nullif(trim(coalesce(p_shift, '')), ''),
+    nullif(trim(coalesce(p_notes, '')), ''),
+    v_uid
+  );
+
+  select * into v_wo from public.work_orders where upper(order_code) = v_wo_code for update;
+  if found then
+    v_next_fulfilled := round((v_wo.fulfilled_qty + p_quantity)::numeric, 2);
+    update public.work_orders
+    set fulfilled_qty = v_next_fulfilled,
+        status = case when v_next_fulfilled >= target_qty then 'completed' else 'in_progress' end
+    where id = v_wo.id;
+  else
+    insert into public.work_orders (
+      order_code, item_id, target_qty, fulfilled_qty, customer_or_line, due_date, status
+    ) values (
+      v_wo_code,
+      v_batch.item_id,
+      round(p_quantity::numeric, 2),
+      round(p_quantity::numeric, 2),
+      v_clean_line,
+      current_date,
+      'in_progress'
+    );
+  end if;
+
+  insert into public.audit_logs (actor_id, action, entity_type, entity_ref, details)
+  values (
+    v_uid,
+    'صرف باتش وربط بأمر شغل',
+    'movement',
+    format('%s / %s', v_batch.batch_code, v_wo_code),
+    format('صرف %s لأمر الشغل %s على %s', round(p_quantity::numeric, 2), v_wo_code, v_clean_line)
+  );
+
+  return jsonb_build_object('batch_id', v_batch.id, 'packaged_qty', v_new_pkg, 'work_order_code', v_wo_code);
+end;
+$$;
+
+grant execute on function public.record_receiving_tx(text, uuid, text, text, numeric, date, date, text, text, text) to authenticated;
+grant execute on function public.record_manufacturing_tx(uuid, numeric, text, text, text) to authenticated;
+grant execute on function public.record_packaging_tx(uuid, text, numeric, text, text, text) to authenticated;
+
 
