@@ -63,6 +63,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
       : 'create_packaging';
   const allowed = hasPermission(currentUser, state.rolePermissions, perm);
   const canCreateItem = hasPermission(currentUser, state.rolePermissions, 'create_item');
+  const canEditMaxLimit = hasPermission(currentUser, state.rolePermissions, 'manage_batch_max_limit');
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -164,7 +165,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
     [state.batches, effectiveRecItemId]
   );
 
-  const parsedRecMax = recMaxCapacity.trim() ? Number(recMaxCapacity) : undefined;
+  const parsedRecMax = canEditMaxLimit && recMaxCapacity.trim() ? Number(recMaxCapacity) : undefined;
   const effectiveRecMax =
     parsedRecMax !== undefined && Number.isFinite(parsedRecMax) && parsedRecMax > 0
       ? parsedRecMax
@@ -193,7 +194,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
         batchCode: recBatchCode,
         quantity: Number(recQty),
         maxCapacityQty:
-          parsedRecMax !== undefined && Number.isFinite(parsedRecMax) && parsedRecMax > 0
+          canEditMaxLimit && parsedRecMax !== undefined && Number.isFinite(parsedRecMax) && parsedRecMax > 0
             ? parsedRecMax
             : undefined,
         supplier: recSupplier,
@@ -704,24 +705,26 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                 </div>
               </div>
 
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  الحد الأقصى للباتش ({selectedRecItem?.unit || 'وحدة'}) — اختياري
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  value={recMaxCapacity}
-                  onChange={(e) => setRecMaxCapacity(e.target.value)}
-                  placeholder={
-                    matchedRecBatch?.maxCapacityQty
-                      ? `الحد الحالي: ${formatNumber(matchedRecBatch.maxCapacityQty)} — اكتب رقماً جديداً للتعديل`
-                      : 'مثال: 10000 (يُستخدم لحساب الكمية اللازمة لإتمام الباتش)'
-                  }
-                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-                />
-              </div>
+              {canEditMaxLimit && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    الحد الأقصى للباتش ({selectedRecItem?.unit || 'وحدة'}) — اختياري
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={recMaxCapacity}
+                    onChange={(e) => setRecMaxCapacity(e.target.value)}
+                    placeholder={
+                      matchedRecBatch?.maxCapacityQty
+                        ? `الحد الحالي: ${formatNumber(matchedRecBatch.maxCapacityQty)} — اكتب رقماً جديداً للتعديل`
+                        : 'مثال: 10000 (يُستخدم لحساب الكمية اللازمة لإتمام الباتش)'
+                    }
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+              )}
 
               {(matchedRecBatch || effectiveRecMax !== undefined) && (
                 <div

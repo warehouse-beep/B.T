@@ -262,8 +262,11 @@ export function updateBatchesRouting(
       return { nextState: state, error: 'نسبة السكر (Brix %) يجب أن تكون بين 0 و 100.' };
     }
   }
-  if (specs?.maxCapacityQty !== undefined && specs.maxCapacityQty !== null) {
-    if (!Number.isFinite(specs.maxCapacityQty) || specs.maxCapacityQty <= 0) {
+  if (specs?.maxCapacityQty !== undefined) {
+    if (!hasPermission(actor, state.rolePermissions, 'manage_batch_max_limit')) {
+      return { nextState: state, error: 'ليس لديك صلاحية تحديد أو تعديل الحد الأقصى للباتش.' };
+    }
+    if (specs.maxCapacityQty !== null && (!Number.isFinite(specs.maxCapacityQty) || specs.maxCapacityQty <= 0)) {
       return { nextState: state, error: 'الحد الأقصى للباتش يجب أن يكون أكبر من صفر.' };
     }
   }
@@ -445,8 +448,13 @@ export function recordReceiving(
   const cleanCode = input.batchCode.trim().toUpperCase();
   if (!cleanCode) return { nextState: state, error: 'يرجى إدخال رقم الباتش.' };
 
-  if (input.maxCapacityQty !== undefined && (!Number.isFinite(input.maxCapacityQty) || input.maxCapacityQty <= 0)) {
-    return { nextState: state, error: 'الحد الأقصى للباتش يجب أن يكون أكبر من صفر.' };
+  if (input.maxCapacityQty !== undefined) {
+    if (!hasPermission(actor, state.rolePermissions, 'manage_batch_max_limit')) {
+      return { nextState: state, error: 'ليس لديك صلاحية تحديد أو تعديل الحد الأقصى للباتش.' };
+    }
+    if (!Number.isFinite(input.maxCapacityQty) || input.maxCapacityQty <= 0) {
+      return { nextState: state, error: 'الحد الأقصى للباتش يجب أن يكون أكبر من صفر.' };
+    }
   }
 
   const existing = state.batches.find((b) => b.batchCode.toUpperCase() === cleanCode);

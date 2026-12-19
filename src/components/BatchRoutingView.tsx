@@ -57,6 +57,7 @@ export const BatchRoutingView: React.FC<BatchRoutingViewProps> = ({
   onOpenItem,
 }) => {
   const canRoute = hasPermission(currentUser, state.rolePermissions, 'manage_batch_routing');
+  const canEditMaxLimit = hasPermission(currentUser, state.rolePermissions, 'manage_batch_max_limit');
 
   const [query, setQuery] = useState('');
   const [routingFilter, setRoutingFilter] = useState<string>('all');
@@ -289,7 +290,9 @@ export const BatchRoutingView: React.FC<BatchRoutingViewProps> = ({
 
     const specs: BatchQualitySpecsUpdate = {
       brix: editBrix.trim() === '' ? null : Number(editBrix),
-      maxCapacityQty: editMaxCapacity.trim() === '' ? null : Number(editMaxCapacity),
+      ...(canEditMaxLimit
+        ? { maxCapacityQty: editMaxCapacity.trim() === '' ? null : Number(editMaxCapacity) }
+        : {}),
       pesticides: cleanPesticideEntries,
       pesticidesTested: cleanPesticideEntries.length > 0 ? true : editPesticidesTested,
     };
@@ -384,16 +387,28 @@ export const BatchRoutingView: React.FC<BatchRoutingViewProps> = ({
             <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
               الحد الأقصى للباتش ({state.items.find((i) => i.id === batch.itemId)?.unit || 'وحدة'})
             </label>
-            <input
-              type="number"
-              step="0.01"
-              min="0.01"
-              dir="ltr"
-              value={editMaxCapacity}
-              onChange={(e) => setEditMaxCapacity(e.target.value)}
-              placeholder="اختياري — مثال: 10000"
-              className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-left font-mono text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-            />
+            {canEditMaxLimit ? (
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                dir="ltr"
+                value={editMaxCapacity}
+                onChange={(e) => setEditMaxCapacity(e.target.value)}
+                placeholder="اختياري — مثال: 10000"
+                className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-left font-mono text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              />
+            ) : (
+              <div
+                title="يتطلب صلاحية تحديد وتعديل الحد الأقصى للباتش"
+                className="flex min-h-[40px] w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-100 px-3 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-400"
+              >
+                <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                  {typeof batch.maxCapacityQty === 'number' ? formatNumber(batch.maxCapacityQty) : 'غير محدد'}
+                </span>
+                <span className="text-[11px]">للقراءة فقط</span>
+              </div>
+            )}
           </div>
 
           <div className="flex items-end">

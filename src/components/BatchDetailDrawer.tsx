@@ -62,6 +62,7 @@ interface BatchDetailDrawerProps {
   allBatches: BatchRecord[];
   canHold: boolean;
   canRoute: boolean;
+  canEditMaxLimit?: boolean;
   canGenealogy?: boolean;
   canAllocate?: boolean;
   canViewFinance?: boolean;
@@ -88,6 +89,7 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
   allBatches,
   canHold,
   canRoute,
+  canEditMaxLimit = false,
   canGenealogy = false,
   canAllocate = false,
   canViewFinance = false,
@@ -659,7 +661,9 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                   e.preventDefault();
                   const specs: BatchQualitySpecsUpdate = {
                     brix: brixDraft.trim() === '' ? null : Number(brixDraft),
-                    maxCapacityQty: maxCapDraft.trim() === '' ? null : Number(maxCapDraft),
+                    ...(canEditMaxLimit
+                      ? { maxCapacityQty: maxCapDraft.trim() === '' ? null : Number(maxCapDraft) }
+                      : {}),
                   };
                   const res = await onUpdateRouting([batch.id], routingDraft, routingNoteDraft, specs);
                   if (res.error) {
@@ -685,7 +689,7 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                     <option key={s} value={s} />
                   ))}
                 </datalist>
-                <div className="grid grid-cols-2 gap-2">
+                <div className={`grid gap-2 ${canEditMaxLimit ? 'grid-cols-2' : 'grid-cols-1'}`}>
                   <input
                     type="number"
                     step="0.1"
@@ -697,16 +701,18 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                     placeholder="Brix %"
                     className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-left font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                   />
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    dir="ltr"
-                    value={maxCapDraft}
-                    onChange={(e) => setMaxCapDraft(e.target.value)}
-                    placeholder="الحد الأقصى للباتش"
-                    className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-left font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-                  />
+                  {canEditMaxLimit && (
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      dir="ltr"
+                      value={maxCapDraft}
+                      onChange={(e) => setMaxCapDraft(e.target.value)}
+                      placeholder="الحد الأقصى للباتش"
+                      className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-left font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                    />
+                  )}
                 </div>
                 <input
                   type="text"

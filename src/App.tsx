@@ -1450,6 +1450,7 @@ export default function App() {
         allBatches={state.batches}
         canHold={hasPermission(currentUser, state.rolePermissions, 'toggle_quality_hold')}
         canRoute={hasPermission(currentUser, state.rolePermissions, 'manage_batch_routing')}
+        canEditMaxLimit={hasPermission(currentUser, state.rolePermissions, 'manage_batch_max_limit')}
         canGenealogy={hasPermission(currentUser, state.rolePermissions, 'manage_batch_genealogy')}
         canAllocate={hasPermission(currentUser, state.rolePermissions, 'manage_allocations')}
         canViewFinance={hasPermission(currentUser, state.rolePermissions, 'view_financial_impact')}

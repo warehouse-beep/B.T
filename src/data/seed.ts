@@ -98,6 +98,12 @@ export const PERMISSION_CATALOG: PermissionMeta[] = [
     description: 'تعيين أو تعديل توجيه الباتشات (مثل التصدير أو أي توجيه مخصص).',
   },
   {
+    key: 'manage_batch_max_limit',
+    label: 'تحديد وتعديل الحد الأقصى للباتش',
+    category: 'الرقابة والجودة',
+    description: 'تحديد أو تعديل السعة القصوى للباتش؛ يظهر لغير المخولين للعرض فقط أثناء الاستلام.',
+  },
+  {
     key: 'manage_batch_genealogy',
     label: 'تقسيم ودمج الباتشات',
     category: 'العمليات',
@@ -187,6 +193,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'create_manufacturing',
     'create_packaging',
     'manage_batch_routing',
+    'manage_batch_max_limit',
     'manage_batch_genealogy',
     'manage_allocations',
     'manage_work_orders',

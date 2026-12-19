@@ -13,6 +13,7 @@ export type PermissionKey =
   | 'create_manufacturing'
   | 'create_packaging'
   | 'manage_batch_routing'
+  | 'manage_batch_max_limit'
   | 'manage_batch_genealogy'
   | 'manage_allocations'
   | 'manage_work_orders'

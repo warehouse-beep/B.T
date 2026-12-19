@@ -723,6 +723,9 @@ begin
   end if;
 
   if p_max_capacity_qty is not null then
+    if not public.has_app_permission('manage_batch_max_limit') then
+      raise exception 'ليس لديك صلاحية تحديد أو تعديل الحد الأقصى للباتش.';
+    end if;
     if p_max_capacity_qty <= 0 then
       raise exception 'الحد الأقصى للباتش يجب أن يكون أكبر من صفر.';
     end if;
@@ -808,4 +811,9 @@ end;
 $$;
 
 grant execute on function public.record_receiving_tx(text, uuid, text, text, numeric, date, date, text, text, text, numeric) to authenticated;
+
+insert into public.role_permissions (role, permission_key) values
+  ('general_supervisor', 'manage_batch_max_limit'),
+  ('system_admin', 'manage_batch_max_limit')
+on conflict do nothing;
 
