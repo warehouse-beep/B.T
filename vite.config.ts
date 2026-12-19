@@ -13,7 +13,7 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: 'auto',
-        includeAssets: ['favicon.ico', 'favicon-32x32.png', 'favicon-48x48.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'assets/aistudio/favicon_79d004f4.png'],
+        includeAssets: ['favicon.ico', 'favicon-32x32.png', 'favicon-48x48.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'og-image.jpg', 'assets/aistudio/favicon_79d004f4.png'],
         manifest: {
           id: '/',
           name: 'Tracking System — تتبع الأصناف والباتشات',
@@ -106,6 +106,29 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+        },
+      },
+      {
+        name: 'social-meta-origin',
+        transformIndexHtml(html: string): string {
+          const rawOrigin =
+            process.env.APP_URL ||
+            process.env.VERCEL_PROJECT_PRODUCTION_URL ||
+            process.env.VERCEL_URL ||
+            '';
+          const origin = rawOrigin
+            ? (/^https?:\/\//i.test(rawOrigin) ? rawOrigin : `https://${rawOrigin}`).replace(/\/+$/, '')
+            : '';
+          const socialUrlTags = origin
+            ? [
+                `<meta property="og:url" content="${origin}/" />`,
+                `<meta property="og:image:secure_url" content="${origin}/og-image.jpg" />`,
+                `<link rel="canonical" href="${origin}/" />`,
+              ].join('\n    ')
+            : '';
+          return html
+            .replace(/__SITE_ORIGIN__/g, origin)
+            .replace('    <!--__SOCIAL_URL_META__-->\n', socialUrlTags ? `    ${socialUrlTags}\n` : '');
         },
       },
     ],
