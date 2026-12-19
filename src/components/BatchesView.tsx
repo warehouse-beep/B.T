@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, Download, GitMerge, ScanLine, Search, ShieldAlert, X } from 'lucide-react';
+import { AlertTriangle, Download, GitMerge, MapPin, ScanLine, Search, ShieldAlert, X } from 'lucide-react';
 import type { AppDatabaseState, AppUser, BatchStatus } from '../types/domain';
 import {
   DEFAULT_ROUTING,
@@ -8,6 +8,8 @@ import {
   formatNumber,
   getBatchRouting,
   getDaysUntil,
+  getMovementLocation,
+  getUniqueLocations,
   getUniqueRoutings,
   hasPermission,
 } from '../services/dataService';
@@ -54,6 +56,7 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | BatchStatus>('all');
   const [routingFilter, setRoutingFilter] = useState<string>('all');
+  const [locationFilter, setLocationFilter] = useState<string>('all');
   const [scannerOpen, setScannerOpen] = useState(false);
   const [selectedMergeIds, setSelectedMergeIds] = useState<string[]>([]);
   const [mergeCode, setMergeCode] = useState('');
@@ -62,6 +65,10 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
   const [mergeFeedback, setMergeFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const canExport = hasPermission(currentUser, state.rolePermissions, 'export_data');
   const uniqueRoutings = useMemo(() => getUniqueRoutings(state.batches), [state.batches]);
+  const uniqueLocations = useMemo(
+    () => getUniqueLocations(state.batches, state.movements),
+    [state.batches, state.movements]
+  );
   const routingSuggestions = useMemo(
     () => Array.from(new Set(['EU', 'FDA', 'DROP', DEFAULT_ROUTING, ...uniqueRoutings])),
     [uniqueRoutings]
@@ -106,23 +113,38 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
     }
   };
 
+  const locationMatchedBatchIds = useMemo(() => {
+    if (locationFilter === 'all') return null;
+    const ids = new Set<string>();
+    const batchById = new Map(state.batches.map((b) => [b.id, b]));
+    for (const b of state.batches) {
+      if ((b.warehouseLocation?.trim() || 'غير محدد') === locationFilter) ids.add(b.id);
+    }
+    for (const mv of state.movements) {
+      if (getMovementLocation(mv, batchById) === locationFilter) ids.add(mv.batchId);
+    }
+    return ids;
+  }, [state.batches, state.movements, locationFilter]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return state.batches.filter((b) => {
       if (statusFilter !== 'all' && b.status !== statusFilter) return false;
       const rt = getBatchRouting(b);
       if (routingFilter !== 'all' && rt !== routingFilter) return false;
+      if (locationMatchedBatchIds && !locationMatchedBatchIds.has(b.id)) return false;
       if (!q) return true;
       const item = state.items.find((i) => i.id === b.itemId);
       return (
         b.batchCode.toLowerCase().includes(q) ||
         rt.toLowerCase().includes(q) ||
         b.supplier.toLowerCase().includes(q) ||
+        b.warehouseLocation.toLowerCase().includes(q) ||
         (item?.name.toLowerCase().includes(q) ?? false) ||
         (item?.sku.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [state.batches, state.items, query, statusFilter, routingFilter]);
+  }, [state.batches, state.items, query, statusFilter, routingFilter, locationMatchedBatchIds]);
 
   const handleExport = () => {
     exportCsvWithBom(
@@ -203,7 +225,7 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="بحث برقم الباتش أو الصنف أو المورد..."
+              placeholder="بحث برقم الباتش أو الصنف أو المورد أو الموقع..."
               className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white pr-10 pl-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
             />
           </div>
@@ -219,6 +241,25 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {uniqueLocations.length > 0 && (
+            <div className="relative flex items-center">
+              <MapPin className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-[#0F766E] dark:text-teal-400" />
+              <select
+                aria-label="تصفية حسب الموقع"
+                value={locationFilter}
+                onChange={(e) => setLocationFilter(e.target.value)}
+                className="min-h-[42px] rounded-lg border border-slate-200 bg-white pr-8 pl-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="all">كل المواقع</option>
+                {uniqueLocations.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {loc}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <select
             aria-label="تصفية حسب التوجيه"
             value={routingFilter}

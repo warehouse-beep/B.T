@@ -14,6 +14,9 @@ import type {
   MovementType,
   PermissionKey,
   PesticideEntry,
+  PublicAuditBatch,
+  PublicAuditMovement,
+  PublicAuditReportData,
   StageMovement,
   StopShipOrder,
   UserRole,
@@ -21,7 +24,14 @@ import type {
   WorkOrder,
   WorkOrderStatus,
 } from '../types/domain';
-import { computeMergedQualitySpecs, DEFAULT_ROUTING, sanitizePesticides, type BatchQualitySpecsUpdate } from './dataService';
+import {
+  computeMergedQualitySpecs,
+  DEFAULT_ROUTING,
+  isAuditRoomExpired,
+  sanitizeAuditCode,
+  sanitizePesticides,
+  type BatchQualitySpecsUpdate,
+} from './dataService';
 
 interface ProfileRow {
   id: string;
@@ -133,6 +143,7 @@ interface MovementRow {
   item_id: string;
   stage: MovementType;
   quantity: number | string;
+  location?: string | null;
   work_order_code: string | null;
   line_name: string | null;
   shift: StageMovement['shift'] | null;
@@ -351,6 +362,7 @@ export async function fetchSupabaseDatabaseState(): Promise<{
 }> {
   try {
     const client = requireClient();
+    await client.rpc('purge_expired_audit_rooms').then(undefined, () => undefined);
     const [
       profilesRes,
       permsRes,
@@ -517,6 +529,7 @@ export async function fetchSupabaseDatabaseState(): Promise<{
         stage: mv.stage,
         quantity: toNum(mv.quantity),
         unit: item?.unit || '',
+        location: mv.location || batch?.warehouseLocation || undefined,
         workOrderCode: mv.work_order_code || undefined,
         lineName: mv.line_name || undefined,
         shift: mv.shift || undefined,
@@ -587,7 +600,7 @@ export async function fetchSupabaseDatabaseState(): Promise<{
           resolutionNote: ss.resolution_note || undefined,
         }));
 
-    const auditRooms: AuditRoomRecord[] = auditRoomsRes.error
+    const mappedRooms: AuditRoomRecord[] = auditRoomsRes.error
       ? []
       : ((auditRoomsRes.data || []) as AuditRoomRow[]).map((rm) => ({
           id: rm.id,
@@ -601,6 +614,12 @@ export async function fetchSupabaseDatabaseState(): Promise<{
           createdByName: rm.created_by_name,
           createdAt: rm.created_at,
         }));
+
+    const expiredRoomIds = mappedRooms.filter((r) => isAuditRoomExpired(r)).map((r) => r.id);
+    if (expiredRoomIds.length > 0) {
+      void client.from('audit_rooms').delete().in('id', expiredRoomIds).then(undefined, () => undefined);
+    }
+    const auditRooms = mappedRooms.filter((r) => !isAuditRoomExpired(r));
 
     return {
       state: {
@@ -796,11 +815,13 @@ export async function dbRecordReceiving(
       createdNewBatch = true;
     }
 
+    const resolvedRecLoc = input.warehouseLocation.trim() || prevLocation || 'منطقة الاستلام الرئيسية';
     const { error: mvErr } = await client.from('stage_movements').insert({
       batch_id: batchId,
       item_id: input.itemId,
       stage: 'receiving',
       quantity: input.quantity,
+      location: resolvedRecLoc,
       shift: input.shift || null,
       reference_no: input.referenceNo?.trim() || null,
       notes: input.notes?.trim() || null,
@@ -837,6 +858,7 @@ export async function dbRecordManufacturing(
   batch: BatchRecord,
   input: {
     quantity: number;
+    location?: string;
     lineName: string;
     shift: 'صباحية' | 'مسائية' | 'ليلية';
     notes?: string;
@@ -844,6 +866,7 @@ export async function dbRecordManufacturing(
 ): Promise<{ error?: string; message?: string }> {
   try {
     const client = requireClient();
+    const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
 
     const { error: rpcErr } = await client.rpc('record_manufacturing_tx', {
       p_batch_id: batch.id,
@@ -851,6 +874,7 @@ export async function dbRecordManufacturing(
       p_line_name: input.lineName.trim(),
       p_shift: input.shift,
       p_notes: input.notes?.trim() || null,
+      p_location: resolvedLocation,
     });
 
     if (!rpcErr) {
@@ -884,6 +908,7 @@ export async function dbRecordManufacturing(
       item_id: batch.itemId,
       stage: 'manufacturing',
       quantity: input.quantity,
+      location: resolvedLocation,
       line_name: input.lineName.trim() || 'خط التصنيع الرئيسي',
       shift: input.shift,
       notes: input.notes?.trim() || null,
@@ -932,6 +957,7 @@ export async function dbRecordPackaging(
   input: {
     quantity: number;
     workOrderCode: string;
+    location?: string;
     lineName?: string;
     shift?: 'صباحية' | 'مسائية' | 'ليلية';
     notes?: string;
@@ -941,6 +967,7 @@ export async function dbRecordPackaging(
     const client = requireClient();
     const woCode = input.workOrderCode.trim().toUpperCase();
     const cleanLine = input.lineName?.trim() || 'خط التعبئة الرئيسي';
+    const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
 
     // 1. Try atomic PostgreSQL RPC transaction first
     const { error: rpcErr } = await client.rpc('record_packaging_tx', {
@@ -950,6 +977,7 @@ export async function dbRecordPackaging(
       p_line_name: cleanLine,
       p_shift: input.shift || null,
       p_notes: input.notes?.trim() || null,
+      p_location: resolvedLocation,
     });
 
     if (!rpcErr) {
@@ -981,6 +1009,7 @@ export async function dbRecordPackaging(
         item_id: batch.itemId,
         stage: 'packaging',
         quantity: input.quantity,
+        location: resolvedLocation,
         work_order_code: woCode,
         line_name: cleanLine,
         shift: input.shift || null,
@@ -1754,3 +1783,156 @@ export async function dbToggleAuditRoom(
     return { error: mapSupabaseErrorAr(err instanceof Error ? err.message : 'تعذر تحديث غرفة المراجعة.') };
   }
 }
+
+export async function dbDeleteAuditRoom(
+  actor: AppUser,
+  room: AuditRoomRecord
+): Promise<{ error?: string; message?: string }> {
+  try {
+    const client = requireClient();
+    const { error } = await client.from('audit_rooms').delete().eq('id', room.id);
+    if (error) return { error: mapSupabaseErrorAr(error.message) };
+    await writeAuditSupabase(
+      actor.id,
+      'حذف رابط وغرفة مراجعة نهائياً',
+      'permission',
+      room.accessCode,
+      `${room.title} — ${room.inspectorName}`
+    );
+    return { message: `تم حذف الرابط والكود ${room.accessCode} نهائياً من قاعدة البيانات.` };
+  } catch (err) {
+    return { error: mapSupabaseErrorAr(err instanceof Error ? err.message : 'تعذر حذف غرفة المراجعة.') };
+  }
+}
+
+export async function dbPurgeExpiredAuditRooms(): Promise<number> {
+  try {
+    const client = getSupabaseClient();
+    if (!client) return 0;
+    const { data, error } = await client.rpc('purge_expired_audit_rooms');
+    if (!error && typeof data === 'number') return data;
+
+    // Fallback when authenticated supervisor deletes expired rooms directly
+    const { data: expiredRows } = await client
+      .from('audit_rooms')
+      .select('id, expires_at');
+    const expiredIds = (expiredRows || [])
+      .filter((r: { id: string; expires_at: string }) => isAuditRoomExpired({ expiresAt: r.expires_at }))
+      .map((r: { id: string }) => r.id);
+    if (expiredIds.length > 0) {
+      await client.from('audit_rooms').delete().in('id', expiredIds);
+      return expiredIds.length;
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function dbFetchPublicAuditRoomReport(accessCode: string): Promise<{
+  report?: PublicAuditReportData;
+  error?: string;
+}> {
+  try {
+    const cleanCode = sanitizeAuditCode(accessCode);
+    if (!cleanCode) {
+      return {
+        report: { valid: false, reason: 'not_found_or_expired', batches: [], movements: [] },
+      };
+    }
+
+    const client = requireClient();
+    const { data, error } = await client.rpc('get_public_audit_room_report', {
+      p_access_code: cleanCode,
+    });
+
+    if (error) {
+      if (isMissingRpcError(error.message, error.code)) {
+        return {
+          error:
+            'دالة فتح روابط المراجعة العامة غير مفعّلة بعد في قاعدة البيانات. يرجى تشغيل أحدث تحديث لملف supabase/schema.sql في Supabase SQL Editor.',
+        };
+      }
+      return { error: mapSupabaseErrorAr(error.message) };
+    }
+
+    const payload = (data || {}) as Record<string, unknown>;
+    if (!payload.valid || !payload.room) {
+      return {
+        report: {
+          valid: false,
+          reason: typeof payload.reason === 'string' ? payload.reason : 'not_found_or_expired',
+          batches: [],
+          movements: [],
+        },
+      };
+    }
+
+    const rawRoom = payload.room as Record<string, unknown>;
+    const room: AuditRoomRecord = {
+      id: String(rawRoom.id || ''),
+      title: String(rawRoom.title || ''),
+      inspectorName: String(rawRoom.inspectorName || ''),
+      accessCode: String(rawRoom.accessCode || cleanCode),
+      routingFilter: rawRoom.routingFilter ? String(rawRoom.routingFilter) : undefined,
+      batchCodes: Array.isArray(rawRoom.batchCodes) ? rawRoom.batchCodes.map(String) : [],
+      expiresAt: String(rawRoom.expiresAt || ''),
+      active: Boolean(rawRoom.active ?? true),
+      createdByName: String(rawRoom.createdByName || ''),
+      createdAt: String(rawRoom.createdAt || ''),
+    };
+
+    const rawBatches = Array.isArray(payload.batches) ? (payload.batches as Record<string, unknown>[]) : [];
+    const batches: PublicAuditBatch[] = rawBatches.map((b) => ({
+      id: String(b.id || ''),
+      batchCode: String(b.batchCode || ''),
+      itemId: String(b.itemId || ''),
+      warehouseLocation: String(b.warehouseLocation || ''),
+      receivedQty: toNum(b.receivedQty as number | string),
+      manufacturedQty: toNum(b.manufacturedQty as number | string),
+      packagedQty: toNum(b.packagedQty as number | string),
+      remainingQty: toNum(b.remainingQty as number | string),
+      maxCapacityQty: b.maxCapacityQty !== undefined && b.maxCapacityQty !== null ? toNum(b.maxCapacityQty as number | string) : undefined,
+      brix: b.brix !== undefined && b.brix !== null ? toNum(b.brix as number | string) : undefined,
+      pesticidesTested: Boolean(b.pesticidesTested),
+      pesticides: Array.isArray(b.pesticides) ? sanitizePesticides(b.pesticides as PesticideEntry[]) : [],
+      status: (String(b.status || 'received') as BatchStatus),
+      routing: String(b.routing || DEFAULT_ROUTING),
+      docVersion: b.docVersion !== undefined ? toNum(b.docVersion as number | string) : 1,
+      productionDate: String(b.productionDate || ''),
+      expiryDate: String(b.expiryDate || ''),
+      itemName: String(b.itemName || '—'),
+      itemSku: b.itemSku ? String(b.itemSku) : undefined,
+      itemUnit: String(b.itemUnit || ''),
+    }));
+
+    const rawMovements = Array.isArray(payload.movements) ? (payload.movements as Record<string, unknown>[]) : [];
+    const movements: PublicAuditMovement[] = rawMovements.map((m) => ({
+      id: String(m.id || ''),
+      batchId: String(m.batchId || ''),
+      batchCode: String(m.batchCode || ''),
+      itemId: String(m.itemId || ''),
+      stage: String(m.stage || 'receiving') as MovementType,
+      quantity: toNum(m.quantity as number | string),
+      unit: String(m.unit || ''),
+      location: m.location ? String(m.location) : undefined,
+      workOrderCode: m.workOrderCode ? String(m.workOrderCode) : undefined,
+      lineName: m.lineName ? String(m.lineName) : undefined,
+      shift: (m.shift ? String(m.shift) : undefined) as StageMovement['shift'] | undefined,
+      performedByName: String(m.performedByName || 'فريق التشغيل'),
+      createdAt: String(m.createdAt || ''),
+    }));
+
+    return {
+      report: {
+        valid: true,
+        room,
+        batches,
+        movements,
+      },
+    };
+  } catch (err) {
+    return { error: mapSupabaseErrorAr(err instanceof Error ? err.message : 'تعذر تحميل تقرير المراجعة.') };
+  }
+}
+

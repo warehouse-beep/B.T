@@ -8,6 +8,9 @@ import type {
   ItemCatalog,
   PermissionKey,
   PesticideEntry,
+  PublicAuditBatch,
+  PublicAuditMovement,
+  PublicAuditReportData,
   StageMovement,
   StopShipOrder,
   UserRole,
@@ -39,13 +42,20 @@ export function loadState(): AppDatabaseState {
     if (!parsed || !Array.isArray(parsed.batches) || !Array.isArray(parsed.users)) {
       return structuredClone(INITIAL_SEED_DATA);
     }
-    return {
+    const rawRooms = Array.isArray(parsed.auditRooms) ? parsed.auditRooms : [];
+    const { activeRooms, removedCount } = purgeExpiredAuditRooms(rawRooms);
+    const hydrated: AppDatabaseState = {
       ...parsed,
+      auditRooms: activeRooms,
       rolePermissions: {
         ...DEFAULT_ROLE_PERMISSIONS,
         ...(parsed.rolePermissions || {}),
       },
     };
+    if (removedCount > 0) {
+      saveState(hydrated);
+    }
+    return hydrated;
   } catch {
     return structuredClone(INITIAL_SEED_DATA);
   }
@@ -414,6 +424,7 @@ export interface AddReceivingInput {
 export interface AddManufacturingInput {
   batchId: string;
   quantity: number;
+  location?: string;
   lineName: string;
   shift: 'صباحية' | 'مسائية' | 'ليلية';
   notes?: string;
@@ -423,6 +434,7 @@ export interface AddPackagingInput {
   batchId: string;
   workOrderCode: string;
   quantity: number;
+  location?: string;
   lineName: string;
   shift: 'صباحية' | 'مسائية' | 'ليلية';
   notes?: string;
@@ -518,6 +530,9 @@ export function recordReceiving(
     updatedBatches = [newBatch, ...state.batches];
   }
 
+  const resolvedLocation =
+    input.warehouseLocation.trim() || existing?.warehouseLocation || 'منطقة الاستلام الرئيسية';
+
   const movement: StageMovement = {
     id: createId('mv'),
     batchId,
@@ -526,6 +541,7 @@ export function recordReceiving(
     stage: 'receiving',
     quantity: input.quantity,
     unit: item.unit,
+    location: resolvedLocation,
     referenceNo: input.referenceNo?.trim() || undefined,
     shift: input.shift,
     notes: input.notes?.trim() || undefined,
@@ -545,7 +561,7 @@ export function recordReceiving(
       existing ? 'إضافة كمية مستلمة لباتش قائم' : 'تسجيل استلام باتش جديد',
       'batch',
       cleanCode,
-      `استلام ${formatNumber(input.quantity)} ${item.unit} من ${item.name} (${input.supplier || 'مورد معتمد'}).`
+      `استلام ${formatNumber(input.quantity)} ${item.unit} من ${item.name} (${input.supplier || 'مورد معتمد'}) — الموقع: ${resolvedLocation}.`
     ),
   };
 
@@ -591,6 +607,8 @@ export function recordManufacturing(
     };
   });
 
+  const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
+
   const movement: StageMovement = {
     id: createId('mv'),
     batchId: batch.id,
@@ -599,6 +617,7 @@ export function recordManufacturing(
     stage: 'manufacturing',
     quantity: input.quantity,
     unit: item.unit,
+    location: resolvedLocation,
     lineName: input.lineName.trim() || 'خط التصنيع الرئيسي',
     shift: input.shift,
     varianceQty: variance,
@@ -642,7 +661,7 @@ export function recordManufacturing(
       'تسجيل كمية مصنعة',
       'movement',
       batch.batchCode,
-      `تصنيع ${formatNumber(input.quantity)} ${item.unit} من ${item.name} على ${input.lineName || 'خط التصنيع الرئيسي'}.`
+      `تصنيع ${formatNumber(input.quantity)} ${item.unit} من ${item.name} على ${input.lineName || 'خط التصنيع الرئيسي'} — الموقع: ${resolvedLocation}.`
     ),
   };
 
@@ -726,6 +745,8 @@ export function recordPackaging(
     ];
   }
 
+  const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
+
   const movement: StageMovement = {
     id: createId('mv'),
     batchId: batch.id,
@@ -734,6 +755,7 @@ export function recordPackaging(
     stage: 'packaging',
     quantity: input.quantity,
     unit: item.unit,
+    location: resolvedLocation,
     workOrderCode: woCode,
     lineName: input.lineName.trim() || 'خط التعبئة الرئيسي',
     shift: input.shift,
@@ -755,7 +777,7 @@ export function recordPackaging(
       'صرف باتش وربط بأمر شغل',
       'movement',
       `${batch.batchCode} / ${woCode}`,
-      `صرف ${formatNumber(input.quantity)} ${item.unit} من ${item.name} لأمر الشغل ${woCode}. المتبقي: ${formatNumber(newRemaining)} ${item.unit}.`
+      `صرف ${formatNumber(input.quantity)} ${item.unit} من ${item.name} لأمر الشغل ${woCode} — الموقع: ${resolvedLocation}. المتبقي: ${formatNumber(newRemaining)} ${item.unit}.`
     ),
   };
 
@@ -1462,6 +1484,75 @@ export function getValueRecoverySuggestions(state: AppDatabaseState): ValueRecov
   return suggestions.sort((a, b) => a.daysUntilExpiry - b.daysUntilExpiry || b.fullLossValue - a.fullLossValue);
 }
 
+export function parseAuditRoomExpiryMs(expiresAt: string): number {
+  const clean = (expiresAt || '').trim();
+  if (!clean) return NaN;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    return new Date(`${clean}T23:59:59`).getTime();
+  }
+  return new Date(clean).getTime();
+}
+
+export function isAuditRoomExpired(room: Pick<AuditRoomRecord, 'expiresAt'>, nowMs = Date.now()): boolean {
+  const ms = parseAuditRoomExpiryMs(room.expiresAt);
+  return !Number.isFinite(ms) || ms <= nowMs;
+}
+
+export function purgeExpiredAuditRooms(
+  rooms: AuditRoomRecord[] | undefined,
+  nowMs = Date.now()
+): { activeRooms: AuditRoomRecord[]; removedCount: number } {
+  const list = Array.isArray(rooms) ? rooms : [];
+  const activeRooms = list.filter((r) => !isAuditRoomExpired(r, nowMs));
+  return {
+    activeRooms,
+    removedCount: list.length - activeRooms.length,
+  };
+}
+
+export function formatRemainingAuditDurationAr(expiresAt: string, nowMs = Date.now()): string {
+  const ms = parseAuditRoomExpiryMs(expiresAt);
+  if (!Number.isFinite(ms) || ms <= nowMs) return 'منتهية';
+  const totalSec = Math.floor((ms - nowMs) / 1000);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (days > 0) return `متبقي ${days} يوم و ${hours} ساعة`;
+  if (hours > 0) return `متبقي ${hours} ساعة و ${mins} دقيقة`;
+  if (mins > 0) return `متبقي ${mins} دقيقة و ${secs} ثانية`;
+  return `متبقي ${secs} ثانية`;
+}
+
+export function sanitizeAuditCode(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().toUpperCase();
+  if (!cleaned || cleaned.length > 64) return null;
+  if (!/^[A-Z0-9-]+$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+export function buildAuditShareUrl(accessCode: string): string {
+  if (typeof window === 'undefined') return `?audit=${encodeURIComponent(accessCode)}`;
+  return `${window.location.origin}${window.location.pathname}?audit=${encodeURIComponent(accessCode)}`;
+}
+
+function generateStrongAuditAccessCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const randomSeg = (len: number): string => {
+    const buf = new Uint32Array(len);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(buf);
+    } else {
+      for (let i = 0; i < len; i++) {
+        buf[i] = Math.floor(Math.random() * 0xffffffff);
+      }
+    }
+    return Array.from(buf, (n) => alphabet[n % alphabet.length]).join('');
+  };
+  return `AUD-${randomSeg(4)}-${randomSeg(4)}-${randomSeg(4)}`;
+}
+
 export function createAuditRoomRecord(
   state: AppDatabaseState,
   actor: AppUser,
@@ -1479,7 +1570,12 @@ export function createAuditRoomRecord(
   if (!input.title.trim() || !input.inspectorName.trim()) {
     return { nextState: state, error: 'يرجى إدخال عنوان الغرفة واسم المفتش أو الجهة.' };
   }
-  const code = `AUD-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.floor(10 + Math.random() * 89)}`;
+  const expMs = parseAuditRoomExpiryMs(input.expiresAt);
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+    return { nextState: state, error: 'يجب أن يكون موعد انتهاء صلاحية الرابط في المستقبل.' };
+  }
+  const normalizedExpiresAt = new Date(expMs).toISOString();
+  const code = generateStrongAuditAccessCode();
   const room: AuditRoomRecord = {
     id: createId('rm'),
     title: input.title.trim(),
@@ -1487,26 +1583,28 @@ export function createAuditRoomRecord(
     accessCode: code,
     routingFilter: input.routingFilter?.trim() ? input.routingFilter.trim().toUpperCase() : undefined,
     batchCodes: input.batchCodes.map((c) => c.trim().toUpperCase()).filter(Boolean),
-    expiresAt: input.expiresAt,
+    expiresAt: normalizedExpiresAt,
     active: true,
     createdByName: actor.name,
     createdAt: new Date().toISOString(),
   };
 
+  const { activeRooms } = purgeExpiredAuditRooms(state.auditRooms);
+
   return {
     nextState: {
       ...state,
-      auditRooms: [room, ...(state.auditRooms || [])],
+      auditRooms: [room, ...activeRooms],
       auditLogs: appendAudit(
         state,
         actor,
-        'إنشاء غرفة مراجعة للمفتشين',
+        'إنشاء رابط تقرير مراجعة مؤقت',
         'permission',
         code,
-        `${room.title} — ${room.inspectorName} (صالحة حتى ${room.expiresAt})`
+        `${room.title} — ${room.inspectorName} (ينتهي ويُحذف تلقائياً في ${formatDateTimeAr(normalizedExpiresAt)})`
       ),
     },
-    message: `تم إنشاء غرفة المراجعة برمز ${code}.`,
+    message: `تم إنشاء رابط المراجعة برمز ${code}.`,
   };
 }
 
@@ -1536,3 +1634,294 @@ export function toggleAuditRoomActive(
     },
   };
 }
+
+export function deleteAuditRoomRecord(
+  state: AppDatabaseState,
+  actor: AppUser,
+  roomId: string
+): ServiceResult {
+  if (!hasPermission(actor, state.rolePermissions, 'manage_audit_rooms')) {
+    return { nextState: state, error: 'ليس لديك صلاحية حذف غرف المراجعة.' };
+  }
+  const room = (state.auditRooms || []).find((r) => r.id === roomId);
+  if (!room) return { nextState: state, error: 'الغرفة غير موجودة أو تم حذفها بالفعل.' };
+
+  return {
+    nextState: {
+      ...state,
+      auditRooms: (state.auditRooms || []).filter((r) => r.id !== roomId),
+      auditLogs: appendAudit(
+        state,
+        actor,
+        'حذف رابط وغرفة مراجعة نهائياً',
+        'permission',
+        room.accessCode,
+        `${room.title} — ${room.inspectorName}`
+      ),
+    },
+    message: `تم حذف الغرفة والرمز ${room.accessCode} نهائياً.`,
+  };
+}
+
+export function getLocalPublicAuditRoomReport(
+  state: AppDatabaseState,
+  accessCode: string
+): { report: PublicAuditReportData; nextState?: AppDatabaseState } {
+  const cleanCode = sanitizeAuditCode(accessCode);
+  const { activeRooms, removedCount } = purgeExpiredAuditRooms(state.auditRooms);
+  const cleanedState =
+    removedCount > 0
+      ? {
+          ...state,
+          auditRooms: activeRooms,
+        }
+      : undefined;
+
+  if (!cleanCode) {
+    return {
+      report: { valid: false, reason: 'not_found_or_expired', batches: [], movements: [] },
+      nextState: cleanedState,
+    };
+  }
+
+  const room = activeRooms.find(
+    (r) => r.accessCode.toUpperCase() === cleanCode && r.active && !isAuditRoomExpired(r)
+  );
+  if (!room) {
+    return {
+      report: { valid: false, reason: 'not_found_or_expired', batches: [], movements: [] },
+      nextState: cleanedState,
+    };
+  }
+
+  const codeSet = new Set(room.batchCodes.map((c) => c.toUpperCase()));
+  const matchedBatches = state.batches.filter((b) => {
+    const matchesRouting =
+      !room.routingFilter ||
+      getBatchRouting(b).toUpperCase() === room.routingFilter.toUpperCase();
+    const matchesCode = codeSet.size === 0 || codeSet.has(b.batchCode.toUpperCase());
+    return matchesRouting && matchesCode;
+  });
+
+  const batchIds = new Set(matchedBatches.map((b) => b.id));
+  const itemById = new Map(state.items.map((i) => [i.id, i]));
+  const batchById = new Map(matchedBatches.map((b) => [b.id, b]));
+
+  const batches: PublicAuditBatch[] = matchedBatches.map((b) => {
+    const item = itemById.get(b.itemId);
+    return {
+      id: b.id,
+      batchCode: b.batchCode,
+      itemId: b.itemId,
+      warehouseLocation: b.warehouseLocation,
+      receivedQty: b.receivedQty,
+      manufacturedQty: b.manufacturedQty,
+      packagedQty: b.packagedQty,
+      remainingQty: b.remainingQty,
+      maxCapacityQty: b.maxCapacityQty,
+      brix: b.brix,
+      pesticidesTested: b.pesticidesTested,
+      pesticides: b.pesticides,
+      status: b.status,
+      routing: getBatchRouting(b),
+      docVersion: b.docVersion ?? 1,
+      productionDate: b.productionDate,
+      expiryDate: b.expiryDate,
+      itemName: item?.name || '—',
+      itemSku: item?.sku,
+      itemUnit: item?.unit || '',
+    };
+  });
+
+  const movements: PublicAuditMovement[] = state.movements
+    .filter((m) => batchIds.has(m.batchId))
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .map((m) => ({
+      id: m.id,
+      batchId: m.batchId,
+      batchCode: m.batchCode,
+      itemId: m.itemId,
+      stage: m.stage,
+      quantity: m.quantity,
+      unit: m.unit || itemById.get(m.itemId)?.unit || '',
+      location: getMovementLocation(m, batchById),
+      workOrderCode: m.workOrderCode,
+      lineName: m.lineName,
+      shift: m.shift,
+      performedByName: m.performedByName,
+      createdAt: m.createdAt,
+    }));
+
+  return {
+    report: {
+      valid: true,
+      room,
+      batches,
+      movements,
+    },
+    nextState: cleanedState,
+  };
+}
+
+export function getMovementLocation(
+  mv: StageMovement,
+  batchById?: Map<string, BatchRecord>
+): string {
+  const own = mv.location?.trim();
+  if (own) return own;
+  const bLoc = batchById?.get(mv.batchId)?.warehouseLocation?.trim();
+  return bLoc || 'غير محدد';
+}
+
+export function getUniqueLocations(
+  batches: BatchRecord[],
+  movements: StageMovement[]
+): string[] {
+  const set = new Set<string>();
+  for (const b of batches) {
+    const loc = b.warehouseLocation?.trim();
+    if (loc) set.add(loc);
+  }
+  for (const mv of movements) {
+    const loc = mv.location?.trim();
+    if (loc) set.add(loc);
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+}
+
+export interface LocationAnalyticsSummary {
+  location: string;
+  operationCount: number;
+  receivingCount: number;
+  manufacturingCount: number;
+  packagingCount: number;
+  receivedQty: number;
+  manufacturedQty: number;
+  packagedQty: number;
+  batchCount: number;
+  remainingQty: number;
+  avgYieldPct: number | null;
+  openIssuesCount: number;
+  valueAtLocation: number;
+}
+
+export function getLocationAnalytics(
+  state: AppDatabaseState,
+  routingFilter?: string | null
+): LocationAnalyticsSummary[] {
+  const batchById = new Map(state.batches.map((b) => [b.id, b]));
+  const openIssuesByBatch = new Map<string, number>();
+  for (const iss of state.issues) {
+    if (iss.status !== 'resolved' && iss.batchId) {
+      openIssuesByBatch.set(iss.batchId, (openIssuesByBatch.get(iss.batchId) || 0) + 1);
+    }
+  }
+
+  const accMap = new Map<
+    string,
+    {
+      operationCount: number;
+      receivingCount: number;
+      manufacturingCount: number;
+      packagingCount: number;
+      receivedQty: number;
+      manufacturedQty: number;
+      packagedQty: number;
+      involvedBatchIds: Set<string>;
+      storedBatchIds: Set<string>;
+    }
+  >();
+
+  const ensureEntry = (loc: string) => {
+    let entry = accMap.get(loc);
+    if (!entry) {
+      entry = {
+        operationCount: 0,
+        receivingCount: 0,
+        manufacturingCount: 0,
+        packagingCount: 0,
+        receivedQty: 0,
+        manufacturedQty: 0,
+        packagedQty: 0,
+        involvedBatchIds: new Set<string>(),
+        storedBatchIds: new Set<string>(),
+      };
+      accMap.set(loc, entry);
+    }
+    return entry;
+  };
+
+  for (const b of state.batches) {
+    if (routingFilter && getBatchRouting(b) !== routingFilter) continue;
+    const loc = b.warehouseLocation?.trim() || 'غير محدد';
+    const entry = ensureEntry(loc);
+    entry.involvedBatchIds.add(b.id);
+    entry.storedBatchIds.add(b.id);
+  }
+
+  for (const mv of state.movements) {
+    const batch = batchById.get(mv.batchId);
+    if (routingFilter && (!batch || getBatchRouting(batch) !== routingFilter)) continue;
+    const loc = getMovementLocation(mv, batchById);
+    const entry = ensureEntry(loc);
+    entry.operationCount += 1;
+    entry.involvedBatchIds.add(mv.batchId);
+    if (mv.stage === 'receiving') {
+      entry.receivingCount += 1;
+      entry.receivedQty = Number((entry.receivedQty + mv.quantity).toFixed(2));
+    } else if (mv.stage === 'manufacturing') {
+      entry.manufacturingCount += 1;
+      entry.manufacturedQty = Number((entry.manufacturedQty + mv.quantity).toFixed(2));
+    } else {
+      entry.packagingCount += 1;
+      entry.packagedQty = Number((entry.packagedQty + mv.quantity).toFixed(2));
+    }
+  }
+
+  return Array.from(accMap.entries())
+    .map(([location, entry]) => {
+      let remainingQty = 0;
+      let valueAtLocation = 0;
+      let openIssuesCount = 0;
+      const yieldPcts: number[] = [];
+
+      for (const bId of entry.storedBatchIds) {
+        const b = batchById.get(bId);
+        if (!b) continue;
+        remainingQty += b.remainingQty;
+        valueAtLocation += getBatchValue(state, b, 'remaining');
+      }
+
+      for (const bId of entry.involvedBatchIds) {
+        const b = batchById.get(bId);
+        if (!b) continue;
+        openIssuesCount += openIssuesByBatch.get(b.id) || 0;
+        if (b.receivedQty > 0 && b.manufacturedQty > 0) {
+          yieldPcts.push((b.manufacturedQty / b.receivedQty) * 100);
+        }
+      }
+
+      const avgYieldPct =
+        yieldPcts.length > 0
+          ? Number((yieldPcts.reduce((s, v) => s + v, 0) / yieldPcts.length).toFixed(1))
+          : null;
+
+      return {
+        location,
+        operationCount: entry.operationCount,
+        receivingCount: entry.receivingCount,
+        manufacturingCount: entry.manufacturingCount,
+        packagingCount: entry.packagingCount,
+        receivedQty: entry.receivedQty,
+        manufacturedQty: entry.manufacturedQty,
+        packagedQty: entry.packagedQty,
+        batchCount: entry.involvedBatchIds.size,
+        remainingQty: Number(remainingQty.toFixed(2)),
+        avgYieldPct,
+        openIssuesCount,
+        valueAtLocation: Number(valueAtLocation.toFixed(2)),
+      };
+    })
+    .sort((a, b) => b.operationCount - a.operationCount || b.remainingQty - a.remainingQty);
+}
+

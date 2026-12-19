@@ -879,6 +879,14 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                           <span>{mv.performedByName}</span>
                           <span aria-hidden="true">·</span>
                           <span>{ROLE_META[mv.performedByRole].shortLabel}</span>
+                          {(mv.location || batch.warehouseLocation) && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-medium text-slate-700 dark:text-slate-300">
+                                الموقع: {mv.location || batch.warehouseLocation}
+                              </span>
+                            </>
+                          )}
                           {mv.lineName && (
                             <>
                               <span aria-hidden="true">·</span>

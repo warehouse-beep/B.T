@@ -4,6 +4,7 @@ import {
   ArrowDownLeft,
   CheckCircle2,
   Factory,
+  MapPin,
   Package,
   Plus,
   ScanLine,
@@ -15,6 +16,7 @@ import {
   formatNumber,
   generateNextItemSku,
   getBatchRouting,
+  getUniqueLocations,
   hasPermission,
   type AddManufacturingInput,
   type AddPackagingInput,
@@ -102,6 +104,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   );
   const [mfgBatchId, setMfgBatchId] = useState(mfgEligible[0]?.id || '');
   const [mfgQty, setMfgQty] = useState('');
+  const [mfgLocation, setMfgLocation] = useState('');
   const [mfgLine, setMfgLine] = useState('');
   const [mfgShift, setMfgShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('صباحية');
   const [mfgNotes, setMfgNotes] = useState('');
@@ -114,9 +117,15 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const [pkgBatchId, setPkgBatchId] = useState(pkgEligible[0]?.id || '');
   const [pkgWoCode, setPkgWoCode] = useState(state.workOrders.find((w) => w.status !== 'completed')?.orderCode || '');
   const [pkgQty, setPkgQty] = useState('');
+  const [pkgLocation, setPkgLocation] = useState('');
   const [pkgLine, setPkgLine] = useState('خط التعبئة الآلي 1');
   const [pkgShift, setPkgShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('مسائية');
   const [pkgNotes, setPkgNotes] = useState('');
+
+  const uniqueLocations = useMemo(
+    () => getUniqueLocations(state.batches, state.movements),
+    [state.batches, state.movements]
+  );
 
   const effectiveRecItemId = state.items.some((i) => i.id === recItemId)
     ? recItemId
@@ -229,6 +238,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
       const res = await onManufacturingSubmit({
         batchId: effectiveMfgBatchId,
         quantity: Number(mfgQty),
+        location: mfgLocation.trim() || selectedMfgBatch?.warehouseLocation || 'الموقع الرئيسي',
         lineName: mfgLine,
         shift: mfgShift,
         notes: mfgNotes,
@@ -255,6 +265,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
         batchId: effectivePkgBatchId,
         workOrderCode: pkgWoCode,
         quantity: Number(pkgQty),
+        location: pkgLocation.trim() || selectedPkgBatch?.warehouseLocation || 'الموقع الرئيسي',
         lineName: pkgLine,
         shift: pkgShift,
         notes: pkgNotes,
@@ -818,8 +829,9 @@ export const StageFormsView: React.FC<StageFormProps> = ({
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">موقع التخزين</label>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">الموقع (الاستلام / التخزين)</label>
                   <input
+                    list="operation-locations-list"
                     value={recLocation}
                     onChange={(e) => setRecLocation(e.target.value)}
                     placeholder="مثال: مستودع 1 · رف A"
@@ -968,7 +980,17 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                 />
               </div>
 
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid gap-4 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">الموقع</label>
+                  <input
+                    list="operation-locations-list"
+                    value={mfgLocation}
+                    onChange={(e) => setMfgLocation(e.target.value)}
+                    placeholder={selectedMfgBatch?.warehouseLocation || 'مثال: مصنع 1 · صالة الإنتاج'}
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">خط التصنيع</label>
                   <input
@@ -1117,7 +1139,17 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                 />
               </div>
 
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid gap-4 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">الموقع</label>
+                  <input
+                    list="operation-locations-list"
+                    value={pkgLocation}
+                    onChange={(e) => setPkgLocation(e.target.value)}
+                    placeholder={selectedPkgBatch?.warehouseLocation || 'مثال: صالة التعبئة الرئيسية'}
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">خط التعبئة</label>
                   <input
@@ -1204,6 +1236,15 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                               </span>
                             </>
                           )}
+                          {(mv.location || batch?.warehouseLocation) && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                                <MapPin className="h-3 w-3 text-[#0F766E] dark:text-teal-400" />
+                                {mv.location || batch?.warehouseLocation}
+                              </span>
+                            </>
+                          )}
                           {mv.lineName && (
                             <>
                               <span aria-hidden="true">·</span>
@@ -1247,6 +1288,12 @@ export const StageFormsView: React.FC<StageFormProps> = ({
           )}
         </section>
       </div>
+
+      <datalist id="operation-locations-list">
+        {uniqueLocations.map((loc) => (
+          <option key={loc} value={loc} />
+        ))}
+      </datalist>
 
       <CameraScannerModal
         open={scannerTarget !== null}

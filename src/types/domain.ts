@@ -144,6 +144,53 @@ export interface AuditRoomRecord {
   createdAt: string;
 }
 
+export interface PublicAuditBatch {
+  id: string;
+  batchCode: string;
+  itemId: string;
+  warehouseLocation: string;
+  receivedQty: number;
+  manufacturedQty: number;
+  packagedQty: number;
+  remainingQty: number;
+  maxCapacityQty?: number;
+  brix?: number;
+  pesticidesTested?: boolean;
+  pesticides?: PesticideEntry[];
+  status: BatchStatus;
+  routing: string;
+  docVersion?: number;
+  productionDate: string;
+  expiryDate: string;
+  itemName: string;
+  itemSku?: string;
+  itemUnit: string;
+}
+
+export interface PublicAuditMovement {
+  id: string;
+  batchId: string;
+  batchCode: string;
+  itemId: string;
+  stage: MovementType;
+  quantity: number;
+  unit: string;
+  location?: string;
+  workOrderCode?: string;
+  lineName?: string;
+  shift?: 'صباحية' | 'مسائية' | 'ليلية';
+  performedByName: string;
+  createdAt: string;
+}
+
+export interface PublicAuditReportData {
+  valid: boolean;
+  reason?: string;
+  room?: AuditRoomRecord;
+  batches: PublicAuditBatch[];
+  movements: PublicAuditMovement[];
+}
+
 export type MovementType = 'receiving' | 'manufacturing' | 'packaging';
 
 export interface StageMovement {
@@ -154,6 +201,7 @@ export interface StageMovement {
   stage: MovementType;
   quantity: number;
   unit: string;
+  location?: string;
   workOrderCode?: string;
   lineName?: string;
   shift?: 'صباحية' | 'مسائية' | 'ليلية';

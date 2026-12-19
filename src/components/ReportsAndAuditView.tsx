@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Lock, Printer, ShieldAlert } from 'lucide-react';
+import { Download, Lock, MapPin, Printer, ShieldAlert } from 'lucide-react';
 import type { AppDatabaseState, AppUser } from '../types/domain';
 import {
   DEFAULT_ROUTING,
@@ -11,6 +11,9 @@ import {
   getBatchRouting,
   getBatchValue,
   getBatchWaitingDays,
+  getLocationAnalytics,
+  getMovementLocation,
+  getUniqueLocations,
   getUniqueRoutings,
   hasPermission,
 } from '../services/dataService';
@@ -23,10 +26,11 @@ interface ReportsViewProps {
   currentUser: AppUser;
 }
 
-type ReportTab = 'consolidated' | 'receiving' | 'manufacturing' | 'packaging' | 'routing';
+type ReportTab = 'consolidated' | 'locations' | 'receiving' | 'manufacturing' | 'packaging' | 'routing';
 
 const REPORT_TABS: { id: ReportTab; label: string }[] = [
   { id: 'consolidated', label: 'التقرير المجمّع لكل المراحل' },
+  { id: 'locations', label: 'تحليلات المواقع' },
   { id: 'receiving', label: 'تقرير الاستلام' },
   { id: 'manufacturing', label: 'تقرير التصنيع' },
   { id: 'packaging', label: 'تقرير التعبئة' },
@@ -43,32 +47,58 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
   const canViewFinance = hasPermission(currentUser, state.rolePermissions, 'view_financial_impact');
 
   const [activeTab, setActiveTab] = useState<ReportTab>('consolidated');
+  const [locationFilter, setLocationFilter] = useState<string>('all');
 
   const batchById = useMemo(() => new Map(state.batches.map((b) => [b.id, b])), [state.batches]);
   const itemById = useMemo(() => new Map(state.items.map((i) => [i.id, i])), [state.items]);
 
+  const uniqueLocations = useMemo(
+    () => getUniqueLocations(state.batches, state.movements),
+    [state.batches, state.movements]
+  );
+
+  const locationBatches = useMemo(() => {
+    if (locationFilter === 'all') return state.batches;
+    const ids = new Set<string>();
+    for (const b of state.batches) {
+      if ((b.warehouseLocation?.trim() || 'غير محدد') === locationFilter) ids.add(b.id);
+    }
+    for (const mv of state.movements) {
+      if (getMovementLocation(mv, batchById) === locationFilter) ids.add(mv.batchId);
+    }
+    return state.batches.filter((b) => ids.has(b.id));
+  }, [state.batches, state.movements, batchById, locationFilter]);
+
+  const locationSummary = useMemo(() => {
+    const all = getLocationAnalytics(state);
+    if (locationFilter === 'all') return all;
+    return all.filter((l) => l.location === locationFilter);
+  }, [state, locationFilter]);
+
   const itemSummary = useMemo(() => {
-    return state.items.map((item) => {
-      const batches = state.batches.filter((b) => b.itemId === item.id);
-      const rec = batches.reduce((s, b) => s + b.receivedQty, 0);
-      const mfg = batches.reduce((s, b) => s + b.manufacturedQty, 0);
-      const pkg = batches.reduce((s, b) => s + b.packagedQty, 0);
-      const rem = batches.reduce((s, b) => s + b.remainingQty, 0);
-      const recWithMfg = batches.filter((b) => b.manufacturedQty > 0).reduce((s, b) => s + b.receivedQty, 0);
-      const loss = recWithMfg > 0 ? Math.max(0, Number((recWithMfg - mfg).toFixed(2))) : 0;
-      const yieldPct = recWithMfg > 0 ? ((mfg / recWithMfg) * 100).toFixed(1) : '—';
-      const totalValue = Number(batches.reduce((s, b) => s + getBatchValue(state, b, 'remaining'), 0).toFixed(2));
-      const routingCounts = new Map<string, number>();
-      for (const b of batches) {
-        const r = getBatchRouting(b);
-        routingCounts.set(r, (routingCounts.get(r) || 0) + 1);
-      }
-      const routingBreakdown = Array.from(routingCounts.entries())
-        .map(([k, v]) => `${k}: ${v}`)
-        .join(' | ');
-      return { item, count: batches.length, rec, mfg, pkg, rem, loss, yieldPct, totalValue, routingBreakdown };
-    });
-  }, [state]);
+    return state.items
+      .map((item) => {
+        const batches = locationBatches.filter((b) => b.itemId === item.id);
+        const rec = batches.reduce((s, b) => s + b.receivedQty, 0);
+        const mfg = batches.reduce((s, b) => s + b.manufacturedQty, 0);
+        const pkg = batches.reduce((s, b) => s + b.packagedQty, 0);
+        const rem = batches.reduce((s, b) => s + b.remainingQty, 0);
+        const recWithMfg = batches.filter((b) => b.manufacturedQty > 0).reduce((s, b) => s + b.receivedQty, 0);
+        const loss = recWithMfg > 0 ? Math.max(0, Number((recWithMfg - mfg).toFixed(2))) : 0;
+        const yieldPct = recWithMfg > 0 ? ((mfg / recWithMfg) * 100).toFixed(1) : '—';
+        const totalValue = Number(batches.reduce((s, b) => s + getBatchValue(state, b, 'remaining'), 0).toFixed(2));
+        const routingCounts = new Map<string, number>();
+        for (const b of batches) {
+          const r = getBatchRouting(b);
+          routingCounts.set(r, (routingCounts.get(r) || 0) + 1);
+        }
+        const routingBreakdown = Array.from(routingCounts.entries())
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(' | ');
+        return { item, count: batches.length, rec, mfg, pkg, rem, loss, yieldPct, totalValue, routingBreakdown };
+      })
+      .filter((r) => locationFilter === 'all' || r.count > 0);
+  }, [state, locationBatches, locationFilter]);
 
   const totals = useMemo(() => {
     const count = itemSummary.reduce((s, r) => s + r.count, 0);
@@ -82,8 +112,8 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
   }, [itemSummary]);
 
   const routingSummary = useMemo(() => {
-    return getUniqueRoutings(state.batches).map((routing) => {
-      const batches = state.batches.filter((b) => getBatchRouting(b) === routing);
+    return getUniqueRoutings(locationBatches).map((routing) => {
+      const batches = locationBatches.filter((b) => getBatchRouting(b) === routing);
       return {
         routing,
         count: batches.length,
@@ -94,34 +124,46 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
         value: Number(batches.reduce((s, b) => s + getBatchValue(state, b, 'remaining'), 0).toFixed(2)),
       };
     });
-  }, [state]);
+  }, [state, locationBatches]);
 
   const receivingMovements = useMemo(
     () =>
       state.movements
-        .filter((m) => m.stage === 'receiving')
+        .filter(
+          (m) =>
+            m.stage === 'receiving' &&
+            (locationFilter === 'all' || getMovementLocation(m, batchById) === locationFilter)
+        )
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
-    [state.movements]
+    [state.movements, batchById, locationFilter]
   );
 
   const manufacturingMovements = useMemo(
     () =>
       state.movements
-        .filter((m) => m.stage === 'manufacturing')
+        .filter(
+          (m) =>
+            m.stage === 'manufacturing' &&
+            (locationFilter === 'all' || getMovementLocation(m, batchById) === locationFilter)
+        )
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
-    [state.movements]
+    [state.movements, batchById, locationFilter]
   );
 
   const packagingMovements = useMemo(
     () =>
       state.movements
-        .filter((m) => m.stage === 'packaging')
+        .filter(
+          (m) =>
+            m.stage === 'packaging' &&
+            (locationFilter === 'all' || getMovementLocation(m, batchById) === locationFilter)
+        )
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
-    [state.movements]
+    [state.movements, batchById, locationFilter]
   );
 
   const riskBatches = useMemo(() => {
-    return state.batches
+    return locationBatches
       .filter((b) => {
         const r = getBatchRouting(b);
         return r === DEFAULT_ROUTING || r === 'DROP' || b.stopShipActive || b.status === 'on_hold';
@@ -131,7 +173,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
         if (!a.stopShipActive && b.stopShipActive) return 1;
         return getBatchWaitingDays(b) - getBatchWaitingDays(a);
       });
-  }, [state.batches]);
+  }, [locationBatches]);
 
   if (mode === 'audit') {
     if (!canAudit) {
@@ -240,6 +282,47 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
       return;
     }
 
+    if (activeTab === 'locations') {
+      const headers = [
+        'الموقع',
+        'إجمالي العمليات',
+        'عمليات الاستلام',
+        'عمليات التصنيع',
+        'عمليات التعبئة',
+        'عدد الباتشات',
+        'المستلم',
+        'المصنّع',
+        'المنصرف',
+        'الرصيد المتبقي',
+        'متوسط الكفاءة %',
+        'البلاغات النشطة',
+      ];
+      if (canViewFinance) headers.push('القيمة المخزنية بالموقع');
+      exportCsvWithBom(
+        'tracking-locations-analytics.csv',
+        headers,
+        locationSummary.map((l) => {
+          const row: (string | number)[] = [
+            l.location,
+            l.operationCount,
+            l.receivingCount,
+            l.manufacturingCount,
+            l.packagingCount,
+            l.batchCount,
+            l.receivedQty,
+            l.manufacturedQty,
+            l.packagedQty,
+            l.remainingQty,
+            l.avgYieldPct === null ? '—' : l.avgYieldPct,
+            l.openIssuesCount,
+          ];
+          if (canViewFinance) row.push(l.valueAtLocation);
+          return row;
+        })
+      );
+      return;
+    }
+
     if (activeTab === 'receiving') {
       exportCsvWithBom(
         'tracking-receiving-stage-report.csv',
@@ -253,7 +336,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
             b ? getBatchRouting(b) : '—',
             it?.name || '—',
             b?.supplier || '—',
-            b?.warehouseLocation || '—',
+            getMovementLocation(m, batchById),
             m.referenceNo || '—',
             b?.expiryDate || '—',
             m.quantity,
@@ -268,7 +351,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     if (activeTab === 'manufacturing') {
       exportCsvWithBom(
         'tracking-manufacturing-stage-report.csv',
-        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'خط الإنتاج', 'الوردية', 'الكمية المصنّعة', 'الوحدة', 'الكفاءة %', 'المسؤول'],
+        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'الموقع', 'خط الإنتاج', 'الوردية', 'الكمية المصنّعة', 'الوحدة', 'الكفاءة %', 'المسؤول'],
         manufacturingMovements.map((m) => {
           const b = batchById.get(m.batchId);
           const it = itemById.get(m.itemId);
@@ -278,6 +361,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
             m.batchCode,
             b ? getBatchRouting(b) : '—',
             it?.name || '—',
+            getMovementLocation(m, batchById),
             m.lineName || '—',
             m.shift || '—',
             m.quantity,
@@ -293,7 +377,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     if (activeTab === 'packaging') {
       exportCsvWithBom(
         'tracking-packaging-stage-report.csv',
-        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'أمر الشغل', 'الخط', 'الوردية', 'الكمية المنصرفة', 'الوحدة', 'المسؤول'],
+        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'الموقع', 'أمر الشغل', 'الخط', 'الوردية', 'الكمية المنصرفة', 'الوحدة', 'المسؤول'],
         packagingMovements.map((m) => {
           const b = batchById.get(m.batchId);
           const it = itemById.get(m.itemId);
@@ -302,6 +386,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
             m.batchCode,
             b ? getBatchRouting(b) : '—',
             it?.name || '—',
+            getMovementLocation(m, batchById),
             m.workOrderCode || '—',
             m.lineName || '—',
             m.shift || '—',
@@ -314,7 +399,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
       return;
     }
 
-    const headers = ['الباتش', 'التوجيه', 'الصنف', 'الحالة', 'إيقاف شحن', 'أيام الانتظار', 'المتبقي', 'الوحدة', 'تاريخ الانتهاء'];
+    const headers = ['الباتش', 'التوجيه', 'الصنف', 'الموقع', 'الحالة', 'إيقاف شحن', 'أيام الانتظار', 'المتبقي', 'الوحدة', 'تاريخ الانتهاء'];
     if (canViewFinance) headers.push('القيمة المعرّضة للخطر');
     exportCsvWithBom(
       'tracking-routing-risk-report.csv',
@@ -325,6 +410,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
           b.batchCode,
           getBatchRouting(b),
           it?.name || '—',
+          b.warehouseLocation || '—',
           b.status,
           b.stopShipActive ? 'نعم' : 'لا',
           getBatchWaitingDays(b),
@@ -368,6 +454,24 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {uniqueLocations.length > 0 && (
+            <div className="relative flex items-center">
+              <MapPin className="pointer-events-none absolute right-3 h-3.5 w-3.5 text-[#0F766E] dark:text-teal-400" />
+              <select
+                aria-label="تصفية التقارير حسب الموقع"
+                value={locationFilter}
+                onChange={(e) => setLocationFilter(e.target.value)}
+                className="min-h-[42px] rounded-lg border border-slate-200 bg-white pr-8 pl-3 text-xs font-semibold text-slate-800 hover:border-[#0F766E] focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="all">كل المواقع ({uniqueLocations.length})</option>
+                {uniqueLocations.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {loc}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <button
             type="button"
             onClick={() => window.print()}
@@ -531,6 +635,72 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
         </div>
       )}
 
+      {/* TAB 1B: LOCATIONS ANALYTICS REPORT */}
+      {activeTab === 'locations' && (
+        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+              تقرير وتحليلات المواقع عبر جميع العمليات ({locationSummary.length})
+            </h2>
+          </div>
+          {locationSummary.length === 0 ? (
+            <p className="p-12 text-center text-sm text-slate-500">لا توجد بيانات مواقع مسجلة حتى الآن.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-right text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50/70 font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
+                  <tr>
+                    <th className="px-4 py-3">الموقع</th>
+                    <th className="px-3 py-3 text-left">إجمالي العمليات</th>
+                    <th className="px-3 py-3 text-left">استلام / تصنيع / تعبئة</th>
+                    <th className="px-3 py-3 text-left">الباتشات</th>
+                    <th className="px-3 py-3 text-left">المستلم</th>
+                    <th className="px-3 py-3 text-left">المصنّع</th>
+                    <th className="px-3 py-3 text-left">المنصرف</th>
+                    <th className="px-3 py-3 text-left">المتبقي بالموقع</th>
+                    <th className="px-3 py-3 text-left">متوسط الكفاءة</th>
+                    <th className="px-3 py-3 text-left">بلاغات نشطة</th>
+                    {canViewFinance && <th className="px-4 py-3 text-left">القيمة بالموقع</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {locationSummary.map((l) => (
+                    <tr key={l.location}>
+                      <td className="px-4 py-3 font-semibold text-slate-900 dark:text-white">
+                        <span className="inline-flex items-center gap-1.5">
+                          <MapPin className="h-3.5 w-3.5 text-[#0F766E] dark:text-teal-400" />
+                          <span>{l.location}</span>
+                        </span>
+                      </td>
+                      <td className="px-3 py-3 text-left font-mono font-semibold tabular-nums">{formatNumber(l.operationCount)}</td>
+                      <td className="px-3 py-3 text-left font-mono tabular-nums text-slate-500">
+                        {l.receivingCount} / {l.manufacturingCount} / {l.packagingCount}
+                      </td>
+                      <td className="px-3 py-3 text-left font-mono tabular-nums">{formatNumber(l.batchCount)}</td>
+                      <td className="px-3 py-3 text-left font-mono tabular-nums">{formatNumber(l.receivedQty)}</td>
+                      <td className="px-3 py-3 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
+                        {formatNumber(l.manufacturedQty)}
+                      </td>
+                      <td className="px-3 py-3 text-left font-mono tabular-nums">{formatNumber(l.packagedQty)}</td>
+                      <td className="px-3 py-3 text-left font-mono font-semibold tabular-nums">{formatNumber(l.remainingQty)}</td>
+                      <td className="px-3 py-3 text-left font-mono tabular-nums">
+                        {l.avgYieldPct === null ? '—' : `${l.avgYieldPct}%`}
+                      </td>
+                      <td className="px-3 py-3 text-left font-mono tabular-nums">{l.openIssuesCount}</td>
+                      {canViewFinance && (
+                        <td className="px-4 py-3 text-left font-mono font-semibold tabular-nums">
+                          {formatCurrency(l.valueAtLocation)}
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* TAB 2: RECEIVING STAGE REPORT */}
       {activeTab === 'receiving' && (
         <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
@@ -569,7 +739,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                         <td className="px-4 py-3">{b ? <RoutingTag routing={b.routing} /> : '—'}</td>
                         <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{b?.supplier || '—'}</td>
-                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{b?.warehouseLocation || '—'}</td>
+                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
                         <td className="px-4 py-3 font-mono text-slate-500">{m.referenceNo || '—'}</td>
                         <td className="px-4 py-3 tabular-nums text-slate-500">{b ? formatDateAr(b.expiryDate) : '—'}</td>
                         <td className="px-4 py-3 text-left font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
@@ -605,6 +775,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                     <th className="px-4 py-3">الباتش</th>
                     <th className="px-4 py-3">التوجيه</th>
                     <th className="px-4 py-3">الصنف</th>
+                    <th className="px-4 py-3">الموقع</th>
                     <th className="px-4 py-3">خط الإنتاج</th>
                     <th className="px-4 py-3">الوردية</th>
                     <th className="px-4 py-3 text-left">الكمية المصنّعة</th>
@@ -623,6 +794,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                         <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-white">{m.batchCode}</td>
                         <td className="px-4 py-3">{b ? <RoutingTag routing={b.routing} /> : '—'}</td>
                         <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
+                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.lineName || '—'}</td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.shift || '—'}</td>
                         <td className="px-4 py-3 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
@@ -661,6 +833,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                     <th className="px-4 py-3">الباتش</th>
                     <th className="px-4 py-3">التوجيه</th>
                     <th className="px-4 py-3">الصنف</th>
+                    <th className="px-4 py-3">الموقع</th>
                     <th className="px-4 py-3">أمر الشغل</th>
                     <th className="px-4 py-3">الخط</th>
                     <th className="px-4 py-3">الوردية</th>
@@ -678,6 +851,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                         <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-white">{m.batchCode}</td>
                         <td className="px-4 py-3">{b ? <RoutingTag routing={b.routing} /> : '—'}</td>
                         <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
+                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
                         <td className="px-4 py-3 font-mono font-semibold text-[#0F766E] dark:text-teal-400">
                           {m.workOrderCode || '—'}
                         </td>
@@ -758,6 +932,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                       <th className="px-4 py-3">الباتش</th>
                       <th className="px-4 py-3">التوجيه</th>
                       <th className="px-4 py-3">الصنف</th>
+                      <th className="px-4 py-3">الموقع</th>
                       <th className="px-4 py-3">الحالة</th>
                       <th className="px-4 py-3 text-left">أيام الانتظار</th>
                       <th className="px-4 py-3 text-left">المتبقي</th>
@@ -778,6 +953,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                           </td>
                           <td className="px-4 py-3"><RoutingTag routing={b.routing} /></td>
                           <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
+                          <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{b.warehouseLocation || '—'}</td>
                           <td className="px-4 py-3 text-slate-600 dark:text-slate-300">
                             {b.stopShipActive ? 'إيقاف شحن طارئ' : b.status === 'on_hold' ? 'موقوف للجودة' : 'نشط'}
                           </td>

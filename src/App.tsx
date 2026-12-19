@@ -37,6 +37,7 @@ import type {
   ItemCatalog,
   NavSection,
   PermissionKey,
+  PublicAuditReportData,
   UserRole,
   WorkflowIssue,
   WorkOrder,
@@ -44,20 +45,26 @@ import type {
 import {
   allocateBatchToOrder,
   appendAudit,
+  buildAuditShareUrl,
   createAuditRoomRecord,
   createCatalogItem,
   createId,
+  deleteAuditRoomRecord,
   generateNextItemSku,
   getBatchRouting,
   getBlastRadius,
+  getLocalPublicAuditRoomReport,
   hasPermission,
+  isAuditRoomExpired,
   loadSessionUserId,
   loadState,
   mergeBatchRecords,
+  purgeExpiredAuditRooms,
   recordManufacturing,
   recordPackaging,
   recordReceiving,
   releaseEmergencyStopShip,
+  sanitizeAuditCode,
   saveSessionUserId,
   saveState,
   splitBatchRecord,
@@ -86,6 +93,7 @@ import { MorningBriefView } from './components/MorningBriefView';
 import { TraceabilityAndRecallView } from './components/TraceabilityAndRecallView';
 import { SuppliersAndRecoveryView } from './components/SuppliersAndRecoveryView';
 import { AuditRoomsView } from './components/AuditRoomsView';
+import { PublicAuditReportView } from './components/PublicAuditReportView';
 import { RoutingTag } from './components/RoutingTag';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SystemNotices } from './components/SystemNotices';
@@ -102,7 +110,10 @@ import {
   dbCreateItem,
   dbCreateUser,
   dbCreateWorkOrder,
+  dbDeleteAuditRoom,
+  dbFetchPublicAuditRoomReport,
   dbMergeBatches,
+  dbPurgeExpiredAuditRooms,
   dbRecordManufacturing,
   dbRecordPackaging,
   dbRecordReceiving,
@@ -124,6 +135,13 @@ import {
 
 const THEME_KEY = 'tracking_system_theme';
 const CLOUD_ADMIN_READY_KEY = 'tracking_system_cloud_admin_ready';
+
+function readAuditCodeFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = new URLSearchParams(window.location.search).get('audit');
+  if (!raw || !raw.trim()) return null;
+  return sanitizeAuditCode(raw) || raw.trim().toUpperCase();
+}
 
 interface NavItem {
   id: NavSection;
@@ -157,6 +175,8 @@ export default function App() {
   const [state, setState] = useState<AppDatabaseState>(() =>
     isSupabaseConfigured ? structuredClone(INITIAL_SEED_DATA) : loadState()
   );
+  const latestStateRef = React.useRef(state);
+  latestStateRef.current = state;
   const [sessionUserId, setSessionUserId] = useState<string | null>(() =>
     isSupabaseConfigured ? null : loadSessionUserId()
   );
@@ -175,6 +195,11 @@ export default function App() {
       return false;
     }
   });
+
+  const [publicAuditCode, setPublicAuditCode] = useState<string | null>(() => readAuditCodeFromLocation());
+  const [publicAuditLoading, setPublicAuditLoading] = useState<boolean>(() => Boolean(readAuditCodeFromLocation() && isSupabaseConfigured));
+  const [publicAuditError, setPublicAuditError] = useState<string>('');
+  const [publicAuditReport, setPublicAuditReport] = useState<PublicAuditReportData | null>(null);
 
   const [syncError, setSyncError] = useState<string>('');
   const [cloudBooting, setCloudBooting] = useState<boolean>(isSupabaseConfigured);
@@ -217,6 +242,98 @@ export default function App() {
     if (isSupabaseConfigured) return;
     saveState(state);
   }, [state]);
+
+  const loadPublicAuditReport = React.useCallback(async (code: string) => {
+    setPublicAuditError('');
+    if (isSupabaseConfigured) {
+      setPublicAuditLoading(true);
+      const res = await dbFetchPublicAuditRoomReport(code);
+      setPublicAuditLoading(false);
+      if (res.error) {
+        setPublicAuditError(res.error);
+        setPublicAuditReport(null);
+      } else {
+        setPublicAuditReport(
+          res.report || { valid: false, reason: 'not_found_or_expired', batches: [], movements: [] }
+        );
+      }
+      return;
+    }
+    const localRes = getLocalPublicAuditRoomReport(latestStateRef.current, code);
+    if (localRes.nextState) {
+      setState(localRes.nextState);
+    }
+    setPublicAuditReport(localRes.report);
+    setPublicAuditLoading(false);
+  }, []);
+
+  useEffect(() => {
+    if (!publicAuditCode) return;
+    void loadPublicAuditReport(publicAuditCode);
+  }, [publicAuditCode, loadPublicAuditReport]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setPublicAuditCode(readAuditCodeFromLocation());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Periodic automatic cleanup of expired audit links/rooms from database / localStorage
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const rooms = latestStateRef.current.auditRooms || [];
+      const hasExpired = rooms.some((r) => isAuditRoomExpired(r));
+      if (!hasExpired) return;
+      if (isSupabaseConfigured) {
+        void dbPurgeExpiredAuditRooms().then((deleted) => {
+          if (deleted > 0) void refreshFromSupabase();
+        });
+      } else {
+        setState((prev) => {
+          const { activeRooms, removedCount } = purgeExpiredAuditRooms(prev.auditRooms);
+          return removedCount > 0 ? { ...prev, auditRooms: activeRooms } : prev;
+        });
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [refreshFromSupabase]);
+
+  const openAuditShareCode = React.useCallback((rawCode: string) => {
+    const cleaned = sanitizeAuditCode(rawCode) || rawCode.trim().toUpperCase();
+    if (!cleaned) return;
+    try {
+      window.history.pushState(null, '', buildAuditShareUrl(cleaned));
+    } catch {
+      // ignore history errors
+    }
+    setPublicAuditCode(cleaned);
+  }, []);
+
+  const exitPublicAuditView = React.useCallback(() => {
+    try {
+      window.history.replaceState(null, '', window.location.pathname + window.location.hash);
+    } catch {
+      // ignore
+    }
+    setPublicAuditCode(null);
+    setPublicAuditReport(null);
+    setPublicAuditError('');
+  }, []);
+
+  const handlePublicAuditExpired = React.useCallback(() => {
+    if (isSupabaseConfigured) {
+      void dbPurgeExpiredAuditRooms().then((deleted) => {
+        if (deleted > 0) void refreshFromSupabase();
+      });
+    } else {
+      setState((prev) => {
+        const { activeRooms, removedCount } = purgeExpiredAuditRooms(prev.auditRooms);
+        return removedCount > 0 ? { ...prev, auditRooms: activeRooms } : prev;
+      });
+    }
+  }, [refreshFromSupabase]);
 
   // Real Supabase session + live multi-device sync
   useEffect(() => {
@@ -703,6 +820,18 @@ export default function App() {
     return { message: result.message };
   };
 
+  const handleDeleteAuditRoom = async (roomId: string): Promise<{ error?: string; message?: string }> => {
+    if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const room = (state.auditRooms || []).find((r) => r.id === roomId);
+    const result = deleteAuditRoomRecord(state, currentUser, roomId);
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured && room) {
+      return runAwaitedCloudMutation(dbDeleteAuditRoom(currentUser, room));
+    }
+    setState(result.nextState);
+    return { message: result.message };
+  };
+
   const handleToggleHold = (batchId: string, hold: boolean, reason: string) => {
     if (!currentUser || !hasPermission(currentUser, state.rolePermissions, 'toggle_quality_hold')) return;
     const batch = state.batches.find((b) => b.id === batchId);
@@ -949,6 +1078,25 @@ export default function App() {
     return { batches, orders };
   }, [quickQuery, state.batches, state.items, state.workOrders]);
 
+  if (publicAuditCode) {
+    return (
+      <>
+        <PublicAuditReportView
+          accessCode={publicAuditCode}
+          loading={publicAuditLoading}
+          error={publicAuditError}
+          report={publicAuditReport}
+          darkMode={darkMode}
+          onToggleDark={() => setDarkMode((d) => !d)}
+          onRetry={() => void loadPublicAuditReport(publicAuditCode)}
+          onExpired={handlePublicAuditExpired}
+          onExitToApp={exitPublicAuditView}
+        />
+        <SystemNotices updateNotice={updateNotice} dismissNotice={dismissNotice} />
+      </>
+    );
+  }
+
   if (!currentUser) {
     return (
       <>
@@ -964,6 +1112,7 @@ export default function App() {
           initialError={cloudAuthError}
           onCloudLogin={handleCloudLogin}
           onCloudSetupAdmin={handleCloudSetupAdmin}
+          onOpenAuditCode={openAuditShareCode}
         />
         <SystemNotices updateNotice={updateNotice} dismissNotice={dismissNotice} />
       </>
@@ -1213,6 +1362,8 @@ export default function App() {
               currentUser={currentUser}
               onCreateAuditRoom={handleCreateAuditRoom}
               onToggleAuditRoom={handleToggleAuditRoom}
+              onDeleteAuditRoom={handleDeleteAuditRoom}
+              onOpenShareLink={openAuditShareCode}
             />
           )}
           {activeNav === 'work_orders' && (

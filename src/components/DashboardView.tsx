@@ -4,6 +4,7 @@ import {
   ArrowDownLeft,
   ArrowUpLeft,
   Factory,
+  MapPin,
   Package,
   ShieldAlert,
   X,
@@ -33,8 +34,12 @@ import {
   formatNumber,
   getBatchRouting,
   getDaysUntil,
+  getLocationAnalytics,
+  getMovementLocation,
+  getUniqueLocations,
   getUniqueRoutings,
   hasPermission,
+  type LocationAnalyticsSummary,
 } from '../services/dataService';
 import { ROLE_META } from '../data/seed';
 import { RoutingTag } from './RoutingTag';
@@ -107,50 +112,121 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const can = (p: PermissionKey) => hasPermission(currentUser, state.rolePermissions, p);
 
   const [selectedRoutingFilter, setSelectedRoutingFilter] = useState<string | null>(null);
+  const [selectedLocationFilter, setSelectedLocationFilter] = useState<string | null>(null);
   const [activeItemsMetric, setActiveItemsMetric] = useState<'batches' | 'qty'>('batches');
+  const [locationChartMetric, setLocationChartMetric] = useState<'qty' | 'ops'>('qty');
+
+  const batchById = useMemo(
+    () => new Map(state.batches.map((b) => [b.id, b])),
+    [state.batches]
+  );
+
+  const uniqueLocations = useMemo(
+    () => getUniqueLocations(state.batches, state.movements),
+    [state.batches, state.movements]
+  );
+
+  const locationBatches = useMemo(() => {
+    if (!selectedLocationFilter) return state.batches;
+    const matchedIds = new Set<string>();
+    for (const b of state.batches) {
+      if ((b.warehouseLocation?.trim() || 'غير محدد') === selectedLocationFilter) {
+        matchedIds.add(b.id);
+      }
+    }
+    for (const mv of state.movements) {
+      if (getMovementLocation(mv, batchById) === selectedLocationFilter) {
+        matchedIds.add(mv.batchId);
+      }
+    }
+    return state.batches.filter((b) => matchedIds.has(b.id));
+  }, [state.batches, state.movements, batchById, selectedLocationFilter]);
 
   const filteredBatches = useMemo(() => {
-    if (!selectedRoutingFilter) return state.batches;
-    return state.batches.filter((b) => getBatchRouting(b) === selectedRoutingFilter);
-  }, [state.batches, selectedRoutingFilter]);
+    if (!selectedRoutingFilter) return locationBatches;
+    return locationBatches.filter((b) => getBatchRouting(b) === selectedRoutingFilter);
+  }, [locationBatches, selectedRoutingFilter]);
 
-  const totalReceived = state.batches.reduce((acc, b) => acc + b.receivedQty, 0);
-  const totalManufactured = state.batches.reduce((acc, b) => acc + b.manufacturedQty, 0);
-  const totalPackaged = state.batches.reduce((acc, b) => acc + b.packagedQty, 0);
-  const openIssues = state.issues.filter((i) => i.status !== 'resolved');
-  const heldBatches = state.batches.filter((b) => b.status === 'on_hold');
-  const expiringSoon = state.batches.filter(
+  const filteredBatchIds = useMemo(
+    () => new Set(filteredBatches.map((b) => b.id)),
+    [filteredBatches]
+  );
+
+  const filteredMovements = useMemo(() => {
+    return state.movements.filter((mv) => {
+      if (selectedLocationFilter && getMovementLocation(mv, batchById) !== selectedLocationFilter) {
+        return false;
+      }
+      if (selectedRoutingFilter) {
+        const b = batchById.get(mv.batchId);
+        if (!b || getBatchRouting(b) !== selectedRoutingFilter) return false;
+      }
+      return true;
+    });
+  }, [state.movements, batchById, selectedLocationFilter, selectedRoutingFilter]);
+
+  const hasActiveFilter = Boolean(selectedRoutingFilter || selectedLocationFilter);
+  const kpiBatches = hasActiveFilter ? filteredBatches : state.batches;
+
+  const totalReceived = selectedLocationFilter
+    ? filteredMovements.filter((m) => m.stage === 'receiving').reduce((s, m) => s + m.quantity, 0)
+    : kpiBatches.reduce((acc, b) => acc + b.receivedQty, 0);
+  const totalManufactured = selectedLocationFilter
+    ? filteredMovements.filter((m) => m.stage === 'manufacturing').reduce((s, m) => s + m.quantity, 0)
+    : kpiBatches.reduce((acc, b) => acc + b.manufacturedQty, 0);
+  const totalPackaged = selectedLocationFilter
+    ? filteredMovements.filter((m) => m.stage === 'packaging').reduce((s, m) => s + m.quantity, 0)
+    : kpiBatches.reduce((acc, b) => acc + b.packagedQty, 0);
+
+  const openIssues = state.issues.filter(
+    (i) => i.status !== 'resolved' && (!hasActiveFilter || (i.batchId && filteredBatchIds.has(i.batchId)))
+  );
+  const heldBatches = kpiBatches.filter((b) => b.status === 'on_hold');
+  const expiringSoon = kpiBatches.filter(
     (b) => b.remainingQty > 0 && getDaysUntil(b.expiryDate) <= 30
   );
 
-  // Per-item flow chart data (responds to interactive routing filter)
-  const chartData = useMemo(
-    () =>
-      state.items
+  // Per-item flow chart data (responds to interactive routing & location filters)
+  const chartData = useMemo(() => {
+    if (selectedLocationFilter) {
+      return state.items
         .map((item) => {
-          const itemBatches = filteredBatches.filter((b) => b.itemId === item.id);
+          const itemMoves = filteredMovements.filter((m) => m.itemId === item.id);
           return {
             name: item.name.split(' ').slice(0, 2).join(' '),
-            مستلم: itemBatches.reduce((s, b) => s + b.receivedQty, 0),
-            مصنّع: itemBatches.reduce((s, b) => s + b.manufacturedQty, 0),
-            منصرف: itemBatches.reduce((s, b) => s + b.packagedQty, 0),
+            مستلم: itemMoves.filter((m) => m.stage === 'receiving').reduce((s, m) => s + m.quantity, 0),
+            مصنّع: itemMoves.filter((m) => m.stage === 'manufacturing').reduce((s, m) => s + m.quantity, 0),
+            منصرف: itemMoves.filter((m) => m.stage === 'packaging').reduce((s, m) => s + m.quantity, 0),
           };
         })
-        .filter((d) => !selectedRoutingFilter || d.مستلم > 0 || d.مصنّع > 0 || d.منصرف > 0),
-    [state.items, filteredBatches, selectedRoutingFilter]
-  );
+        .filter((d) => d.مستلم > 0 || d.مصنّع > 0 || d.منصرف > 0);
+    }
+    return state.items
+      .map((item) => {
+        const itemBatches = filteredBatches.filter((b) => b.itemId === item.id);
+        return {
+          name: item.name.split(' ').slice(0, 2).join(' '),
+          مستلم: itemBatches.reduce((s, b) => s + b.receivedQty, 0),
+          مصنّع: itemBatches.reduce((s, b) => s + b.manufacturedQty, 0),
+          منصرف: itemBatches.reduce((s, b) => s + b.packagedQty, 0),
+        };
+      })
+      .filter((d) => !selectedRoutingFilter || d.مستلم > 0 || d.مصنّع > 0 || d.منصرف > 0);
+  }, [state.items, filteredBatches, filteredMovements, selectedLocationFilter, selectedRoutingFilter]);
 
-  const yieldRate =
-    totalReceived > 0 && totalManufactured > 0
-      ? ((totalManufactured / Math.max(1, state.batches.filter((b) => b.manufacturedQty > 0).reduce((s, b) => s + b.receivedQty, 0))) * 100).toFixed(1)
-      : '0.0';
+  const yieldRate = useMemo(() => {
+    const mfgBatches = kpiBatches.filter((b) => b.manufacturedQty > 0 && b.receivedQty > 0);
+    if (mfgBatches.length === 0) return '0.0';
+    const sumRec = mfgBatches.reduce((s, b) => s + b.receivedQty, 0);
+    const sumMfg = mfgBatches.reduce((s, b) => s + b.manufacturedQty, 0);
+    return ((sumMfg / Math.max(1, sumRec)) * 100).toFixed(1);
+  }, [kpiBatches]);
 
-  const recentMovements = state.movements.slice(0, 6);
+  const recentMovements = filteredMovements.slice(0, 6);
 
-  // Routing status donut data (always reflects all batches so user can switch filter freely)
+  // Routing status donut data (reflects location filter if set, while keeping all routings switchable)
   const routingChartData = useMemo<RoutingChartDatum[]>(() => {
-    const labels = getUniqueRoutings(state.batches);
-    // Keep EU, FDA, DROP, WAITING in clear order first, then any custom routings
+    const labels = getUniqueRoutings(locationBatches);
     const priority = ['EU', 'FDA', 'DROP', 'WAITING'];
     const ordered = [...labels].sort((a, b) => {
       const ia = priority.indexOf(a.toUpperCase());
@@ -161,10 +237,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       return a.localeCompare(b);
     });
 
-    const totalBatches = Math.max(1, state.batches.length);
+    const totalBatches = Math.max(1, locationBatches.length);
     let customIdx = 0;
     return ordered.map((label) => {
-      const matched = state.batches.filter((b) => getBatchRouting(b) === label);
+      const matched = locationBatches.filter((b) => getBatchRouting(b) === label);
       const isStandard = priority.includes(label.toUpperCase());
       const color = getRoutingChartColor(label, isStandard ? 0 : customIdx++);
       return {
@@ -176,7 +252,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         color,
       };
     });
-  }, [state.batches]);
+  }, [locationBatches]);
+
+  // Location analytics across all operations & batches (responds to routing filter)
+  const locationAnalytics = useMemo<LocationAnalyticsSummary[]>(
+    () => getLocationAnalytics(state, selectedRoutingFilter),
+    [state, selectedRoutingFilter]
+  );
 
   // Batch yield percentage chart data
   const batchYieldData = useMemo<YieldChartDatum[]>(() => {
@@ -241,6 +323,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setSelectedRoutingFilter((prev) => (prev === routing ? null : routing));
   };
 
+  const toggleLocationFilter = (loc: string) => {
+    setSelectedLocationFilter((prev) => (prev === loc ? null : loc));
+  };
+
   return (
     <div className="space-y-6">
       {/* Header & Role Quick Actions */}
@@ -255,6 +341,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {uniqueLocations.length > 0 && (
+            <div className="relative flex items-center">
+              <MapPin className="pointer-events-none absolute right-3 h-3.5 w-3.5 text-[#0F766E] dark:text-teal-400" />
+              <select
+                aria-label="تصفية التحليلات حسب الموقع"
+                value={selectedLocationFilter || 'all'}
+                onChange={(e) => setSelectedLocationFilter(e.target.value === 'all' ? null : e.target.value)}
+                className="min-h-[42px] rounded-lg border border-slate-200 bg-white pr-8 pl-3 text-xs font-semibold text-slate-800 hover:border-[#0F766E] focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="all">كل المواقع ({uniqueLocations.length})</option>
+                {uniqueLocations.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {loc}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {can('create_receiving') && (
             <button
               type="button"
@@ -291,17 +396,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       {/* Unified Single-Elevation KPI Strip */}
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-slate-200 bg-slate-200 lg:grid-cols-4 dark:border-slate-800 dark:bg-slate-800">
         <div className="bg-white p-5 dark:bg-slate-900">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">إجمالي المستلم</div>
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            {selectedLocationFilter ? `المستلم (${selectedLocationFilter})` : 'إجمالي المستلم'}
+          </div>
           <div className="mt-2 font-mono text-2xl font-semibold text-slate-900 tabular-nums dark:text-white">
             {formatNumber(totalReceived)}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            عبر <span className="font-mono">{state.batches.length}</span> باتش مسجل
+            عبر <span className="font-mono">{kpiBatches.length}</span> باتش مسجل
           </div>
         </div>
 
         <div className="bg-white p-5 dark:bg-slate-900">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">إجمالي المصنّع</div>
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            {selectedLocationFilter ? `المصنّع (${selectedLocationFilter})` : 'إجمالي المصنّع'}
+          </div>
           <div className="mt-2 font-mono text-2xl font-semibold text-[#0F766E] tabular-nums dark:text-teal-400">
             {formatNumber(totalManufactured)}
           </div>
@@ -311,12 +420,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="bg-white p-5 dark:bg-slate-900">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">المنصرف للتعبئة</div>
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            {selectedLocationFilter ? `المنصرف (${selectedLocationFilter})` : 'المنصرف للتعبئة'}
+          </div>
           <div className="mt-2 font-mono text-2xl font-semibold text-slate-900 tabular-nums dark:text-white">
             {formatNumber(totalPackaged)}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            مربوط بـ <span className="font-mono">{state.workOrders.length}</span> أوامر شغل
+            عبر <span className="font-mono">{filteredMovements.length}</span> حركة مسجلة
           </div>
         </div>
 
@@ -332,22 +443,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </div>
 
       {/* Active Cross-Filter Banner */}
-      {selectedRoutingFilter && (
+      {hasActiveFilter && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#0F766E]/30 bg-teal-50/70 px-4 py-2.5 text-xs dark:border-teal-500/30 dark:bg-teal-950/30">
-          <div className="flex items-center gap-2 text-slate-800 dark:text-slate-100">
-            <span>تتم تصفية الرسوم البيانية حسب التوجيه:</span>
-            <RoutingTag routing={selectedRoutingFilter} />
+          <div className="flex flex-wrap items-center gap-2 text-slate-800 dark:text-slate-100">
+            <span>تصفية التحليلات الحالية:</span>
+            {selectedLocationFilter && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-[#0F766E]/30 bg-white px-2 py-0.5 font-semibold text-[#0F766E] dark:bg-slate-900 dark:text-teal-300">
+                <MapPin className="h-3 w-3" />
+                {selectedLocationFilter}
+              </span>
+            )}
+            {selectedRoutingFilter && <RoutingTag routing={selectedRoutingFilter} />}
             <span className="text-slate-500 dark:text-slate-400">
-              ({formatNumber(filteredBatches.length)} باتش)
+              ({formatNumber(filteredBatches.length)} باتش · {formatNumber(filteredMovements.length)} حركة)
             </span>
           </div>
           <button
             type="button"
-            onClick={() => setSelectedRoutingFilter(null)}
+            onClick={() => {
+              setSelectedRoutingFilter(null);
+              setSelectedLocationFilter(null);
+            }}
             className="inline-flex min-h-[30px] items-center gap-1 rounded-md px-2 py-1 font-semibold text-[#0F766E] hover:bg-teal-100/70 dark:text-teal-300 dark:hover:bg-teal-900/40"
           >
             <X className="h-3.5 w-3.5" />
-            <span>إظهار كل التوجيهات</span>
+            <span>إظهار الكل</span>
           </button>
         </div>
       )}
@@ -363,7 +483,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 مقارنة فورية بين الكميات المستلمة والمصنّعة والمنصرفة لأوامر الشغل
-                {selectedRoutingFilter ? ` · (${selectedRoutingFilter})` : ''}
+                {selectedLocationFilter ? ` · ${selectedLocationFilter}` : ''}
+                {selectedRoutingFilter ? ` · ${selectedRoutingFilter}` : ''}
               </p>
             </div>
             <button
@@ -919,6 +1040,244 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         )}
       </section>
 
+      {/* Location Analytics Section */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-col gap-3 pb-4 border-b border-slate-100 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
+          <div>
+            <div className="flex items-center gap-2">
+              <MapPin className="h-4 w-4 text-[#0F766E] dark:text-teal-400" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                تحليلات العمليات والمخزون حسب الموقع
+              </h2>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              مقارنة أداء المواقع عبر الاستلام والتصنيع والتعبئة — اضغط على أي موقع لتصفية كل الرسوم البيانية حسبه
+              {selectedRoutingFilter ? ` · (${selectedRoutingFilter})` : ''}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100/70 p-0.5 dark:border-slate-800 dark:bg-slate-950">
+              <button
+                type="button"
+                onClick={() => setLocationChartMetric('qty')}
+                className={`min-h-[32px] rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                  locationChartMetric === 'qty'
+                    ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                }`}
+              >
+                حجم الكميات
+              </button>
+              <button
+                type="button"
+                onClick={() => setLocationChartMetric('ops')}
+                className={`min-h-[32px] rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                  locationChartMetric === 'ops'
+                    ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                }`}
+              >
+                عدد العمليات
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('reports')}
+              className="inline-flex min-h-[34px] items-center gap-1 text-xs font-medium text-[#0F766E] hover:underline dark:text-teal-400 whitespace-nowrap"
+            >
+              <span>تقرير المواقع المفصّل</span>
+              <ArrowUpLeft className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {locationAnalytics.length === 0 ? (
+          <div className="mt-4 flex min-h-[200px] flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 px-6 text-center dark:border-slate-800">
+            <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+              لا توجد بيانات مواقع مسجلة بعد
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              أدخل الموقع في عمليات الاستلام أو التصنيع أو التعبئة لتظهر المقارنة والتحليلات تلقائياً.
+            </p>
+          </div>
+        ) : (
+          <div className="mt-4 space-y-5">
+            <div className="h-[260px] w-full min-w-0" dir="ltr">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={locationAnalytics.slice(0, 10)} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                  <XAxis dataKey="location" tick={{ fontSize: 11, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                  <YAxis allowDecimals={locationChartMetric === 'qty'} tick={{ fontSize: 11, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                  <Tooltip
+                    cursor={{ fill: 'rgba(148, 163, 184, 0.12)' }}
+                    content={({ active, payload }) => {
+                      if (!active || !payload?.length) return null;
+                      const d = payload[0]?.payload as LocationAnalyticsSummary | undefined;
+                      if (!d) return null;
+                      return (
+                        <div dir="rtl" className="rounded-lg bg-slate-900 px-3 py-2 text-xs text-slate-50 shadow-lg">
+                          <div className="flex items-center gap-1.5 font-semibold text-teal-300">
+                            <MapPin className="h-3.5 w-3.5" />
+                            <span>{d.location}</span>
+                          </div>
+                          <div className="mt-1.5 space-y-0.5 border-t border-slate-700 pt-1.5 tabular-nums">
+                            <div>إجمالي العمليات: <span className="font-mono text-white">{formatNumber(d.operationCount)}</span> ({d.receivingCount} استلام · {d.manufacturingCount} تصنيع · {d.packagingCount} تعبئة)</div>
+                            <div>المستلم: <span className="font-mono text-slate-200">{formatNumber(d.receivedQty)}</span></div>
+                            <div>المصنّع: <span className="font-mono text-teal-300">{formatNumber(d.manufacturedQty)}</span></div>
+                            <div>المنصرف: <span className="font-mono text-sky-300">{formatNumber(d.packagedQty)}</span></div>
+                            <div>الرصيد المتبقي بالموقع: <span className="font-mono text-amber-300">{formatNumber(d.remainingQty)}</span></div>
+                          </div>
+                        </div>
+                      );
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '8px' }} />
+                  {locationChartMetric === 'qty' ? (
+                    <>
+                      <Bar
+                        dataKey="receivedQty"
+                        name="مستلم"
+                        fill="#94A3B8"
+                        radius={[4, 4, 0, 0]}
+                        maxBarSize={26}
+                        className="cursor-pointer"
+                        onClick={(_data, idx) => {
+                          const loc = locationAnalytics[idx]?.location;
+                          if (loc) toggleLocationFilter(loc);
+                        }}
+                      />
+                      <Bar
+                        dataKey="manufacturedQty"
+                        name="مصنّع"
+                        fill="#0F766E"
+                        radius={[4, 4, 0, 0]}
+                        maxBarSize={26}
+                        className="cursor-pointer"
+                        onClick={(_data, idx) => {
+                          const loc = locationAnalytics[idx]?.location;
+                          if (loc) toggleLocationFilter(loc);
+                        }}
+                      />
+                      <Bar
+                        dataKey="packagedQty"
+                        name="منصرف"
+                        fill="#0284C7"
+                        radius={[4, 4, 0, 0]}
+                        maxBarSize={26}
+                        className="cursor-pointer"
+                        onClick={(_data, idx) => {
+                          const loc = locationAnalytics[idx]?.location;
+                          if (loc) toggleLocationFilter(loc);
+                        }}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <Bar
+                        dataKey="receivingCount"
+                        name="عمليات استلام"
+                        fill="#94A3B8"
+                        radius={[4, 4, 0, 0]}
+                        maxBarSize={26}
+                        className="cursor-pointer"
+                        onClick={(_data, idx) => {
+                          const loc = locationAnalytics[idx]?.location;
+                          if (loc) toggleLocationFilter(loc);
+                        }}
+                      />
+                      <Bar
+                        dataKey="manufacturingCount"
+                        name="عمليات تصنيع"
+                        fill="#0F766E"
+                        radius={[4, 4, 0, 0]}
+                        maxBarSize={26}
+                        className="cursor-pointer"
+                        onClick={(_data, idx) => {
+                          const loc = locationAnalytics[idx]?.location;
+                          if (loc) toggleLocationFilter(loc);
+                        }}
+                      />
+                      <Bar
+                        dataKey="packagingCount"
+                        name="عمليات تعبئة"
+                        fill="#0284C7"
+                        radius={[4, 4, 0, 0]}
+                        maxBarSize={26}
+                        className="cursor-pointer"
+                        onClick={(_data, idx) => {
+                          const loc = locationAnalytics[idx]?.location;
+                          if (loc) toggleLocationFilter(loc);
+                        }}
+                      />
+                    </>
+                  )}
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+              <table className="w-full text-right text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50/70 font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
+                  <tr>
+                    <th className="px-4 py-2.5">الموقع</th>
+                    <th className="px-3 py-2.5 text-left">العمليات</th>
+                    <th className="px-3 py-2.5 text-left">الباتشات</th>
+                    <th className="px-3 py-2.5 text-left">المستلم</th>
+                    <th className="px-3 py-2.5 text-left">المصنّع</th>
+                    <th className="px-3 py-2.5 text-left">المنصرف</th>
+                    <th className="px-3 py-2.5 text-left">المتبقي</th>
+                    <th className="px-3 py-2.5 text-left">متوسط الكفاءة</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {locationAnalytics.map((loc) => {
+                    const isSelected = selectedLocationFilter === loc.location;
+                    return (
+                      <tr
+                        key={loc.location}
+                        onClick={() => toggleLocationFilter(loc.location)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'bg-teal-50/80 dark:bg-teal-950/40'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                        }`}
+                      >
+                        <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-white">
+                          <span className="inline-flex items-center gap-1.5">
+                            <MapPin className="h-3.5 w-3.5 text-[#0F766E] dark:text-teal-400" />
+                            <span>{loc.location}</span>
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5 text-left font-mono tabular-nums">
+                          {formatNumber(loc.operationCount)}
+                          <span className="mr-1 text-[10px] text-slate-400">
+                            ({loc.receivingCount}/{loc.manufacturingCount}/{loc.packagingCount})
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5 text-left font-mono tabular-nums">{formatNumber(loc.batchCount)}</td>
+                        <td className="px-3 py-2.5 text-left font-mono tabular-nums">{formatNumber(loc.receivedQty)}</td>
+                        <td className="px-3 py-2.5 text-left font-mono font-medium tabular-nums text-[#0F766E] dark:text-teal-400">
+                          {formatNumber(loc.manufacturedQty)}
+                        </td>
+                        <td className="px-3 py-2.5 text-left font-mono tabular-nums">{formatNumber(loc.packagedQty)}</td>
+                        <td className="px-3 py-2.5 text-left font-mono font-semibold tabular-nums">
+                          {formatNumber(loc.remainingQty)}
+                        </td>
+                        <td className="px-3 py-2.5 text-left font-mono font-semibold tabular-nums">
+                          {loc.avgYieldPct === null ? '—' : `${loc.avgYieldPct}%`}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* Recent Stage Movements */}
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center justify-between gap-2 px-5 py-4 border-b border-slate-200 dark:border-slate-800">
@@ -949,6 +1308,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <th className="px-5 py-3">التوجيه</th>
                     <th className="px-5 py-3">الصنف</th>
                     <th className="px-5 py-3">المرحلة</th>
+                    <th className="px-5 py-3">الموقع</th>
                     <th className="px-5 py-3">أمر الشغل / المرجع</th>
                     <th className="px-5 py-3">المنفّذ</th>
                     <th className="px-5 py-3 text-left">الكمية</th>
@@ -959,6 +1319,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {recentMovements.map((mv) => {
                     const item = state.items.find((i) => i.id === mv.itemId);
                     const batch = state.batches.find((b) => b.id === mv.batchId);
+                    const mvLoc = getMovementLocation(mv, batchById);
                     const stageText =
                       mv.stage === 'receiving' ? 'الاستلام' : mv.stage === 'manufacturing' ? 'التصنيع' : 'التعبئة';
                     return (
@@ -975,6 +1336,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         </td>
                         <td className="px-5 py-3 text-slate-800 dark:text-slate-200">{item?.name || '—'}</td>
                         <td className="px-5 py-3 text-xs text-slate-600 dark:text-slate-300">{stageText}</td>
+                        <td className="px-5 py-3 text-xs text-slate-600 dark:text-slate-300">{mvLoc}</td>
                         <td className="px-5 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
                           {mv.workOrderCode || mv.referenceNo || mv.lineName || '—'}
                         </td>
@@ -997,6 +1359,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {recentMovements.map((mv) => {
                 const item = state.items.find((i) => i.id === mv.itemId);
                 const batch = state.batches.find((b) => b.id === mv.batchId);
+                const mvLoc = getMovementLocation(mv, batchById);
                 const stageText =
                   mv.stage === 'receiving' ? 'الاستلام' : mv.stage === 'manufacturing' ? 'التصنيع' : 'التعبئة';
                 return (
@@ -1017,6 +1380,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           <span className="font-mono">{mv.batchCode}</span>
                           <span className="mx-1.5">·</span>
                           <span>{stageText}</span>
+                          <span className="mx-1.5">·</span>
+                          <span>{mvLoc}</span>
                           {mv.workOrderCode && (
                             <>
                               <span className="mx-1.5">·</span>
