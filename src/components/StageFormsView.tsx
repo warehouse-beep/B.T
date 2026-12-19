@@ -85,6 +85,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const [recItemId, setRecItemId] = useState(state.items[0]?.id || '');
   const [recBatchCode, setRecBatchCode] = useState('');
   const [recQty, setRecQty] = useState('');
+  const [recMaxCapacity, setRecMaxCapacity] = useState('');
   const [recSupplier, setRecSupplier] = useState('');
   const [recLocation, setRecLocation] = useState('');
   const [recRef, setRecRef] = useState('');
@@ -135,6 +136,50 @@ export const StageFormsView: React.FC<StageFormProps> = ({
     ? Math.max(0, Number((selectedPkgBatch.manufacturedQty - selectedPkgBatch.packagedQty).toFixed(2)))
     : 0;
 
+  const selectedRecItem = state.items.find((i) => i.id === effectiveRecItemId);
+  const cleanRecBatchCode = recBatchCode.trim().toUpperCase();
+  const matchedRecBatch = useMemo(
+    () =>
+      cleanRecBatchCode
+        ? state.batches.find((b) => b.batchCode.toUpperCase() === cleanRecBatchCode)
+        : undefined,
+    [state.batches, cleanRecBatchCode]
+  );
+
+  const incompleteMaxBatches = useMemo(
+    () =>
+      state.batches
+        .filter(
+          (b) =>
+            typeof b.maxCapacityQty === 'number' &&
+            b.maxCapacityQty > 0 &&
+            b.receivedQty < b.maxCapacityQty &&
+            b.status !== 'completed'
+        )
+        .sort((a, b) => {
+          const aMatch = a.itemId === effectiveRecItemId ? 0 : 1;
+          const bMatch = b.itemId === effectiveRecItemId ? 0 : 1;
+          return aMatch - bMatch;
+        }),
+    [state.batches, effectiveRecItemId]
+  );
+
+  const parsedRecMax = recMaxCapacity.trim() ? Number(recMaxCapacity) : undefined;
+  const effectiveRecMax =
+    parsedRecMax !== undefined && Number.isFinite(parsedRecMax) && parsedRecMax > 0
+      ? parsedRecMax
+      : matchedRecBatch?.maxCapacityQty;
+  const recCurrentReceived = matchedRecBatch?.receivedQty ?? 0;
+  const remainingToCompleteMax =
+    effectiveRecMax !== undefined
+      ? Math.max(0, Number((effectiveRecMax - recCurrentReceived).toFixed(2)))
+      : undefined;
+  const parsedRecQty = Number(recQty) || 0;
+  const recExceedsMax =
+    effectiveRecMax !== undefined &&
+    parsedRecQty > 0 &&
+    Number((recCurrentReceived + parsedRecQty).toFixed(2)) > effectiveRecMax;
+
   const recentStageMovements = state.movements.filter((m) => m.stage === stage).slice(0, 10);
 
   const handleRecSubmit = async (e: React.FormEvent) => {
@@ -147,6 +192,10 @@ export const StageFormsView: React.FC<StageFormProps> = ({
         itemId: effectiveRecItemId,
         batchCode: recBatchCode,
         quantity: Number(recQty),
+        maxCapacityQty:
+          parsedRecMax !== undefined && Number.isFinite(parsedRecMax) && parsedRecMax > 0
+            ? parsedRecMax
+            : undefined,
         supplier: recSupplier,
         warehouseLocation: recLocation,
         referenceNo: recRef,
@@ -160,6 +209,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
       } else {
         setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
         setRecQty('');
+        setRecMaxCapacity('');
         setRecRef('');
         setRecNotes('');
         setRecBatchCode('');
@@ -569,6 +619,50 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                 />
               </div>
 
+              {incompleteMaxBatches.length > 0 && (
+                <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 p-3 dark:border-amber-900/50 dark:bg-amber-950/20">
+                  <div className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+                    باتشات مفتوحة بانتظار إتمام حدها الأقصى (اضغط للاستكمال):
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {incompleteMaxBatches.slice(0, 6).map((b) => {
+                      const it = state.items.find((i) => i.id === b.itemId);
+                      const rem = Math.max(0, Number(((b.maxCapacityQty || 0) - b.receivedQty).toFixed(2)));
+                      const active = b.batchCode.toUpperCase() === cleanRecBatchCode;
+                      return (
+                        <button
+                          key={b.id}
+                          type="button"
+                          onClick={() => {
+                            setRecItemId(b.itemId);
+                            setRecBatchCode(b.batchCode);
+                            setRecSupplier(b.supplier);
+                            setRecLocation(b.warehouseLocation);
+                            setRecProdDate(b.productionDate);
+                            setRecExpiryDate(b.expiryDate);
+                            setRecMaxCapacity('');
+                            window.setTimeout(() => recQtyRef.current?.focus(), 80);
+                          }}
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            active
+                              ? 'border-[#0F766E] bg-[#0F766E] text-white'
+                              : 'border-amber-300/80 bg-white text-slate-800 hover:border-[#0F766E] dark:border-amber-800/60 dark:bg-slate-900 dark:text-slate-100'
+                          }`}
+                        >
+                          <span className="font-mono font-bold">{b.batchCode}</span>
+                          {' · '}
+                          <span>{it?.name || ''}</span>
+                          {' · '}
+                          <span className={active ? 'text-teal-100' : 'text-[#0F766E] dark:text-teal-400'}>
+                            يلزم {formatNumber(rem)} {it?.unit || ''}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">رقم الباتش</label>
@@ -594,7 +688,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    الكمية المستلمة ({state.items.find((i) => i.id === effectiveRecItemId)?.unit || 'وحدة'})
+                    الكمية المستلمة ({selectedRecItem?.unit || 'وحدة'})
                   </label>
                   <input
                     ref={recQtyRef}
@@ -609,6 +703,92 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                   />
                 </div>
               </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  الحد الأقصى للباتش ({selectedRecItem?.unit || 'وحدة'}) — اختياري
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={recMaxCapacity}
+                  onChange={(e) => setRecMaxCapacity(e.target.value)}
+                  placeholder={
+                    matchedRecBatch?.maxCapacityQty
+                      ? `الحد الحالي: ${formatNumber(matchedRecBatch.maxCapacityQty)} — اكتب رقماً جديداً للتعديل`
+                      : 'مثال: 10000 (يُستخدم لحساب الكمية اللازمة لإتمام الباتش)'
+                  }
+                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+              </div>
+
+              {(matchedRecBatch || effectiveRecMax !== undefined) && (
+                <div
+                  className={`space-y-2 rounded-lg border p-3 text-xs ${
+                    recExceedsMax
+                      ? 'border-red-300 bg-red-50/70 dark:border-red-900/60 dark:bg-red-950/30'
+                      : 'border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {matchedRecBatch
+                        ? `إضافة كمية إلى الباتش القائم ${matchedRecBatch.batchCode}`
+                        : `تجهيز الحد الأقصى للباتش الجديد`}
+                    </span>
+                    {remainingToCompleteMax !== undefined && remainingToCompleteMax > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setRecQty(String(remainingToCompleteMax))}
+                        className="rounded-md border border-[#0F766E]/40 bg-white px-2 py-0.5 text-[11px] font-semibold text-[#0F766E] hover:bg-teal-50 dark:bg-slate-900 dark:text-teal-400"
+                      >
+                        تعبئة المتبقي ({formatNumber(remainingToCompleteMax)})
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">المستلم حالياً</div>
+                      <div className="mt-0.5 font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {formatNumber(recCurrentReceived)} {selectedRecItem?.unit}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">الحد الأقصى</div>
+                      <div className="mt-0.5 font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                        {effectiveRecMax !== undefined ? `${formatNumber(effectiveRecMax)} ${selectedRecItem?.unit || ''}` : 'غير محدد'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">يلزم لإتمام الحد</div>
+                      <div className="mt-0.5 font-mono font-bold tabular-nums text-[#0F766E] dark:text-teal-400">
+                        {remainingToCompleteMax !== undefined
+                          ? `${formatNumber(remainingToCompleteMax)} ${selectedRecItem?.unit || ''}`
+                          : '—'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {effectiveRecMax !== undefined && effectiveRecMax > 0 && (
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                      <div
+                        className={`h-full transition-all ${recExceedsMax ? 'bg-red-600' : 'bg-[#0F766E]'}`}
+                        style={{
+                          width: `${Math.min(100, Math.round(((recCurrentReceived + parsedRecQty) / effectiveRecMax) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {recExceedsMax && remainingToCompleteMax !== undefined && (
+                    <div className="font-medium text-red-700 dark:text-red-300">
+                      تنبيه: الكمية المدخلة تتجاوز الحد الأقصى للباتش. أقصى كمية يمكن إضافتها هي {formatNumber(remainingToCompleteMax)} {selectedRecItem?.unit || ''}.
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
@@ -1045,6 +1225,13 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                         <div className="font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-white">
                           {formatNumber(mv.quantity)} {mv.unit}
                         </div>
+                        {stage === 'receiving' && batch?.maxCapacityQty && (
+                          <div className="text-[11px] font-medium text-[#0F766E] tabular-nums dark:text-teal-400">
+                            {batch.receivedQty >= batch.maxCapacityQty
+                              ? `مكتمل (${formatNumber(batch.maxCapacityQty)})`
+                              : `يلزم للإتمام: ${formatNumber(Math.max(0, Number((batch.maxCapacityQty - batch.receivedQty).toFixed(2))))}`}
+                          </div>
+                        )}
                         {mv.shift && (
                           <div className="text-[11px] text-slate-400">وردية {mv.shift}</div>
                         )}

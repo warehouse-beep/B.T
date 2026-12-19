@@ -7,6 +7,7 @@ import type {
   BatchRecord,
   ItemCatalog,
   PermissionKey,
+  PesticideEntry,
   StageMovement,
   StopShipOrder,
   UserRole,
@@ -148,12 +149,100 @@ export function getUniqueRoutings(batches: BatchRecord[]): string[] {
   return [DEFAULT_ROUTING, ...Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'))];
 }
 
+export interface BatchQualitySpecsUpdate {
+  brix?: number | null;
+  pesticidesTested?: boolean;
+  pesticides?: PesticideEntry[];
+  maxCapacityQty?: number | null;
+}
+
+export function normalizePesticideName(name: string): string {
+  return name.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export function sanitizePesticides(entries?: PesticideEntry[]): PesticideEntry[] {
+  if (!Array.isArray(entries)) return [];
+  const merged = new Map<string, PesticideEntry>();
+  for (const raw of entries) {
+    const cleanName = (raw?.name || '').trim().replace(/\s+/g, ' ');
+    if (!cleanName) continue;
+    const concNum = Number(raw?.concentration);
+    const cleanConc = Number.isFinite(concNum) && concNum >= 0 ? Number(concNum.toFixed(4)) : 0;
+    const key = normalizePesticideName(cleanName);
+    const existing = merged.get(key);
+    if (existing) {
+      merged.set(key, {
+        name: existing.name,
+        concentration: Math.max(existing.concentration, cleanConc),
+      });
+    } else {
+      merged.set(key, { name: cleanName, concentration: cleanConc });
+    }
+  }
+  return Array.from(merged.values());
+}
+
+export function getUniquePesticideNames(batches: BatchRecord[]): string[] {
+  const seen = new Map<string, string>();
+  for (const b of batches) {
+    for (const p of b.pesticides || []) {
+      const key = normalizePesticideName(p.name);
+      if (key && !seen.has(key)) {
+        seen.set(key, p.name.trim());
+      }
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) => a.localeCompare(b, 'en'));
+}
+
+export function computeMergedQualitySpecs(sources: BatchRecord[]): {
+  brix?: number;
+  pesticidesTested: boolean;
+  pesticides: PesticideEntry[];
+} {
+  const totalWeight = sources.reduce((sum, s) => sum + Math.max(0, s.remainingQty), 0);
+  const brixSources = sources.filter((s) => typeof s.brix === 'number' && Number.isFinite(s.brix));
+  let brix: number | undefined;
+  if (brixSources.length > 0) {
+    const brixWeight = brixSources.reduce((sum, s) => sum + Math.max(0, s.remainingQty), 0);
+    if (brixWeight > 0) {
+      const weightedSum = brixSources.reduce((sum, s) => sum + (s.brix as number) * Math.max(0, s.remainingQty), 0);
+      brix = Number((weightedSum / brixWeight).toFixed(2));
+    } else {
+      brix = Number((brixSources.reduce((sum, s) => sum + (s.brix as number), 0) / brixSources.length).toFixed(2));
+    }
+  }
+
+  const pesticidesTested = sources.length > 0 && sources.every((s) => Boolean(s.pesticidesTested));
+  const pesticideNames = new Map<string, string>();
+  const weightedConcSum = new Map<string, number>();
+
+  for (const s of sources) {
+    const w = totalWeight > 0 ? Math.max(0, s.remainingQty) : 1;
+    for (const p of s.pesticides || []) {
+      const key = normalizePesticideName(p.name);
+      if (!key) continue;
+      if (!pesticideNames.has(key)) pesticideNames.set(key, p.name.trim());
+      weightedConcSum.set(key, (weightedConcSum.get(key) ?? 0) + Math.max(0, p.concentration) * w);
+    }
+  }
+
+  const denom = totalWeight > 0 ? totalWeight : Math.max(1, sources.length);
+  const pesticides: PesticideEntry[] = Array.from(pesticideNames.entries()).map(([key, name]) => ({
+    name,
+    concentration: Number(((weightedConcSum.get(key) ?? 0) / denom).toFixed(4)),
+  }));
+
+  return { brix, pesticidesTested, pesticides };
+}
+
 export function updateBatchesRouting(
   state: AppDatabaseState,
   actor: AppUser,
   batchIds: string[],
   rawRouting: string,
-  note?: string
+  note?: string,
+  specs?: BatchQualitySpecsUpdate
 ): ServiceResult {
   if (!hasPermission(actor, state.rolePermissions, 'manage_batch_routing')) {
     return { nextState: state, error: 'ليس لديك صلاحية توجيه الباتشات.' };
@@ -168,10 +257,38 @@ export function updateBatchesRouting(
   const cleanNote = note?.trim() || undefined;
   const now = new Date().toISOString();
 
+  if (specs?.brix !== undefined && specs.brix !== null) {
+    if (!Number.isFinite(specs.brix) || specs.brix < 0 || specs.brix > 100) {
+      return { nextState: state, error: 'نسبة السكر (Brix %) يجب أن تكون بين 0 و 100.' };
+    }
+  }
+  if (specs?.maxCapacityQty !== undefined && specs.maxCapacityQty !== null) {
+    if (!Number.isFinite(specs.maxCapacityQty) || specs.maxCapacityQty <= 0) {
+      return { nextState: state, error: 'الحد الأقصى للباتش يجب أن يكون أكبر من صفر.' };
+    }
+  }
+
+  const cleanPesticides = specs?.pesticides !== undefined ? sanitizePesticides(specs.pesticides) : undefined;
+  const resolvedTested =
+    cleanPesticides && cleanPesticides.length > 0
+      ? true
+      : specs?.pesticidesTested;
+
   const targetSet = new Set(batchIds);
   const changedBatches = state.batches.filter((b) => targetSet.has(b.id));
   if (changedBatches.length === 0) {
     return { nextState: state, error: 'لم يتم العثور على الباتشات المحددة.' };
+  }
+
+  if (specs?.maxCapacityQty !== undefined && specs.maxCapacityQty !== null) {
+    const cleanMax = Number(specs.maxCapacityQty.toFixed(2));
+    const overflow = changedBatches.find((b) => b.receivedQty > cleanMax);
+    if (overflow) {
+      return {
+        nextState: state,
+        error: `الحد الأقصى (${formatNumber(cleanMax)}) أقل من الكمية المستلمة بالفعل للباتش ${overflow.batchCode} (${formatNumber(overflow.receivedQty)}).`,
+      };
+    }
   }
 
   const updatedBatches = state.batches.map((b) => {
@@ -180,17 +297,42 @@ export function updateBatchesRouting(
       ...b,
       routing: normalizedRouting,
       routingNote: cleanNote !== undefined ? cleanNote : b.routingNote,
+      brix:
+        specs?.brix === null
+          ? undefined
+          : specs?.brix !== undefined
+          ? Number(specs.brix.toFixed(2))
+          : b.brix,
+      pesticidesTested: resolvedTested !== undefined ? resolvedTested : b.pesticidesTested,
+      pesticides: cleanPesticides !== undefined ? cleanPesticides : b.pesticides,
+      maxCapacityQty:
+        specs?.maxCapacityQty === null
+          ? undefined
+          : specs?.maxCapacityQty !== undefined
+          ? Number(specs.maxCapacityQty.toFixed(2))
+          : b.maxCapacityQty,
       routingUpdatedAt: now,
       routingUpdatedByName: actor.name,
+      docVersion: (b.docVersion ?? 1) + 1,
       updatedAt: now,
     };
   });
 
+  const specSummaryParts: string[] = [];
+  if (specs?.brix !== undefined && specs.brix !== null) specSummaryParts.push(`Brix: ${specs.brix}%`);
+  if (resolvedTested !== undefined) {
+    specSummaryParts.push(`المبيدات: ${cleanPesticides ? cleanPesticides.length : 0}`);
+  }
+  if (specs?.maxCapacityQty !== undefined && specs.maxCapacityQty !== null) {
+    specSummaryParts.push(`الحد الأقصى: ${formatNumber(specs.maxCapacityQty)}`);
+  }
+  const specSuffix = specSummaryParts.length > 0 ? ` [${specSummaryParts.join(' · ')}]` : '';
+
   const refs = changedBatches.map((b) => b.batchCode).join(', ');
   const summary =
     changedBatches.length === 1
-      ? `تغيير توجيه الباتش ${changedBatches[0].batchCode} من ${getBatchRouting(changedBatches[0])} إلى ${displayRouting}${cleanNote ? ` — ملاحظة: ${cleanNote}` : ''}.`
-      : `تعيين التوجيه (${displayRouting}) لعدد ${changedBatches.length} باتش: ${refs}${cleanNote ? ` — ملاحظة: ${cleanNote}` : ''}.`;
+      ? `تغيير توجيه الباتش ${changedBatches[0].batchCode} من ${getBatchRouting(changedBatches[0])} إلى ${displayRouting}${specSuffix}${cleanNote ? ` — ملاحظة: ${cleanNote}` : ''}.`
+      : `تعيين التوجيه (${displayRouting}) لعدد ${changedBatches.length} باتش: ${refs}${specSuffix}${cleanNote ? ` — ملاحظة: ${cleanNote}` : ''}.`;
 
   return {
     nextState: {
@@ -199,7 +341,7 @@ export function updateBatchesRouting(
       auditLogs: appendAudit(
         state,
         actor,
-        changedBatches.length === 1 ? 'تعديل توجيه باتش' : 'توجيه مجموعة باتشات',
+        changedBatches.length === 1 ? 'تعديل توجيه ومواصفات باتش' : 'توجيه مجموعة باتشات',
         'batch',
         changedBatches.length === 1 ? changedBatches[0].batchCode : `${changedBatches.length} باتش`,
         summary
@@ -207,7 +349,7 @@ export function updateBatchesRouting(
     },
     message:
       changedBatches.length === 1
-        ? `تم تحديث توجيه الباتش ${changedBatches[0].batchCode} إلى ${displayRouting}.`
+        ? `تم تحديث الباتش ${changedBatches[0].batchCode} (${displayRouting}).`
         : `تم تحديث توجيه ${changedBatches.length} باتش إلى ${displayRouting}.`,
   };
 }
@@ -256,6 +398,7 @@ export interface AddReceivingInput {
   itemId: string;
   batchCode: string;
   quantity: number;
+  maxCapacityQty?: number;
   supplier: string;
   warehouseLocation: string;
   referenceNo?: string;
@@ -302,8 +445,13 @@ export function recordReceiving(
   const cleanCode = input.batchCode.trim().toUpperCase();
   if (!cleanCode) return { nextState: state, error: 'يرجى إدخال رقم الباتش.' };
 
+  if (input.maxCapacityQty !== undefined && (!Number.isFinite(input.maxCapacityQty) || input.maxCapacityQty <= 0)) {
+    return { nextState: state, error: 'الحد الأقصى للباتش يجب أن يكون أكبر من صفر.' };
+  }
+
   const existing = state.batches.find((b) => b.batchCode.toUpperCase() === cleanCode);
   const now = new Date().toISOString();
+  const cleanMax = input.maxCapacityQty !== undefined ? Number(input.maxCapacityQty.toFixed(2)) : undefined;
 
   let updatedBatches: BatchRecord[];
   let batchId: string;
@@ -312,13 +460,22 @@ export function recordReceiving(
     if (existing.itemId !== input.itemId) {
       return { nextState: state, error: 'رقم الباتش مستخدم بالفعل لصنف آخر.' };
     }
-    batchId = existing.id;
+    const effectiveMax = cleanMax ?? existing.maxCapacityQty;
     const newRec = Number((existing.receivedQty + input.quantity).toFixed(2));
+    if (effectiveMax !== undefined && newRec > effectiveMax) {
+      const remToFill = Math.max(0, Number((effectiveMax - existing.receivedQty).toFixed(2)));
+      return {
+        nextState: state,
+        error: `الكمية تتجاوز الحد الأقصى للباتش (${formatNumber(effectiveMax)} ${item.unit}). المتبقي لإتمام الحد الأقصى: ${formatNumber(remToFill)} ${item.unit}.`,
+      };
+    }
+    batchId = existing.id;
     updatedBatches = state.batches.map((b) =>
       b.id === existing.id
         ? {
             ...b,
             receivedQty: newRec,
+            maxCapacityQty: effectiveMax,
             remainingQty: computeBatchBalance({ ...b, receivedQty: newRec }),
             warehouseLocation: input.warehouseLocation.trim() || b.warehouseLocation,
             updatedAt: now,
@@ -326,6 +483,12 @@ export function recordReceiving(
         : b
     );
   } else {
+    if (cleanMax !== undefined && input.quantity > cleanMax) {
+      return {
+        nextState: state,
+        error: `الكمية المستلمة (${formatNumber(input.quantity)} ${item.unit}) تتجاوز الحد الأقصى المحدد للباتش (${formatNumber(cleanMax)} ${item.unit}).`,
+      };
+    }
     batchId = createId('bth');
     const newBatch: BatchRecord = {
       id: batchId,
@@ -337,6 +500,7 @@ export function recordReceiving(
       manufacturedQty: 0,
       packagedQty: 0,
       remainingQty: input.quantity,
+      maxCapacityQty: cleanMax,
       status: 'received',
       productionDate: input.productionDate,
       expiryDate: input.expiryDate,
@@ -784,6 +948,9 @@ export function splitBatchRecord(
     manufacturedQty: isPostMfg ? Number(splitQty.toFixed(2)) : 0,
     packagedQty: 0,
     remainingQty: Number(splitQty.toFixed(2)),
+    brix: source.brix,
+    pesticidesTested: source.pesticidesTested,
+    pesticides: source.pesticides ? source.pesticides.map((p) => ({ ...p })) : undefined,
     status: isPostMfg ? 'manufacturing' : 'received',
     routing: cleanRouting,
     routingNote: reason.trim() || `ناتج تقسيم من الباتش ${source.batchCode}`,
@@ -864,6 +1031,7 @@ export function mergeBatchRecords(
   const earliestExpiry = [...sources].sort((a, b) => a.expiryDate.localeCompare(b.expiryDate))[0].expiryDate;
   const earliestProd = [...sources].sort((a, b) => a.productionDate.localeCompare(b.productionDate))[0].productionDate;
   const cleanRouting = targetRouting.trim() ? targetRouting.trim().toUpperCase() : DEFAULT_ROUTING;
+  const mergedSpecs = computeMergedQualitySpecs(sources);
   const now = new Date().toISOString();
 
   const mergedBatch: BatchRecord = {
@@ -876,6 +1044,9 @@ export function mergeBatchRecords(
     manufacturedQty: anyManufactured ? totalRemaining : 0,
     packagedQty: 0,
     remainingQty: totalRemaining,
+    brix: mergedSpecs.brix,
+    pesticidesTested: mergedSpecs.pesticidesTested,
+    pesticides: mergedSpecs.pesticides,
     status: anyManufactured ? 'manufacturing' : 'received',
     routing: cleanRouting,
     routingNote: reason.trim() || `دمج من: ${sources.map((s) => s.batchCode).join(', ')}`,

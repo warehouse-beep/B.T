@@ -127,9 +127,28 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
   const handleExport = () => {
     exportCsvWithBom(
       'tracking-batches-report.csv',
-      ['رقم الباتش', 'التوجيه', 'رمز الصنف', 'اسم الصنف', 'المورد', 'الموقع', 'المستلم', 'المصنّع', 'المنصرف', 'المتبقي', 'الحالة', 'تاريخ الانتهاء'],
+      [
+        'رقم الباتش',
+        'التوجيه',
+        'رمز الصنف',
+        'اسم الصنف',
+        'المورد',
+        'الموقع',
+        'المستلم',
+        'الحد الأقصى للباتش',
+        'المصنّع',
+        'المنصرف',
+        'المتبقي',
+        'Brix %',
+        'عدد المبيدات',
+        'تفاصيل المبيدات',
+        'الحالة',
+        'تاريخ الانتهاء',
+      ],
       filtered.map((b) => {
         const it = state.items.find((i) => i.id === b.itemId);
+        const pests = b.pesticides || [];
+        const isTested = Boolean(b.pesticidesTested) || pests.length > 0;
         return [
           b.batchCode,
           getBatchRouting(b),
@@ -138,9 +157,13 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
           b.supplier,
           b.warehouseLocation,
           b.receivedQty,
+          b.maxCapacityQty ?? '',
           b.manufacturedQty,
           b.packagedQty,
           b.remainingQty,
+          typeof b.brix === 'number' ? b.brix : '',
+          isTested ? pests.length : 'غير مفحوص',
+          pests.map((p) => `${p.name} (${p.concentration} ppm)`).join(' | '),
           STATUS_LABEL[b.status],
           b.expiryDate,
         ];
@@ -400,7 +423,12 @@ export const BatchesView: React.FC<BatchesViewProps> = ({
                           </span>
                         </td>
                         <td className="px-5 py-3.5 text-left font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
-                          {formatNumber(b.receivedQty)}
+                          <div>{formatNumber(b.receivedQty)}</div>
+                          {typeof b.maxCapacityQty === 'number' && b.maxCapacityQty > 0 && (
+                            <div className="text-[10px] text-[#0F766E] dark:text-teal-400">
+                              حد: {formatNumber(b.maxCapacityQty)}
+                            </div>
+                          )}
                         </td>
                         <td className="px-5 py-3.5 text-left font-mono text-xs tabular-nums text-[#0F766E] dark:text-teal-400">
                           {formatNumber(b.manufacturedQty)}

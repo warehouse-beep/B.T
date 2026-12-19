@@ -675,4 +675,137 @@ grant execute on function public.record_receiving_tx(text, uuid, text, text, num
 grant execute on function public.record_manufacturing_tx(uuid, numeric, text, text, text) to authenticated;
 grant execute on function public.record_packaging_tx(uuid, text, numeric, text, text, text) to authenticated;
 
+-- 15. Batch max capacity limit, Brix %, and structured pesticide residues
+alter table public.batches add column if not exists max_capacity_qty numeric(14,2);
+alter table public.batches add column if not exists brix numeric(6,2);
+alter table public.batches add column if not exists pesticides_tested boolean not null default false;
+alter table public.batches add column if not exists pesticides jsonb not null default '[]'::jsonb;
+
+drop function if exists public.record_receiving_tx(text, uuid, text, text, numeric, date, date, text, text, text);
+
+create or replace function public.record_receiving_tx(
+  p_batch_code text,
+  p_item_id uuid,
+  p_supplier text,
+  p_warehouse_location text,
+  p_quantity numeric,
+  p_production_date date,
+  p_expiry_date date,
+  p_shift text default null,
+  p_reference_no text default null,
+  p_notes text default null,
+  p_max_capacity_qty numeric default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_code text := upper(trim(coalesce(p_batch_code, '')));
+  v_existing public.batches%rowtype;
+  v_batch_id uuid;
+  v_is_existing boolean := false;
+  v_item_name text;
+  v_clean_max numeric;
+  v_effective_max numeric;
+  v_next_received numeric;
+begin
+  if v_uid is null or not public.has_app_permission('create_receiving') then
+    raise exception 'ليس لديك صلاحية تسجيل الاستلام.';
+  end if;
+  if v_code = '' then
+    raise exception 'يرجى إدخال رقم الباتش.';
+  end if;
+  if p_quantity is null or p_quantity <= 0 then
+    raise exception 'يجب أن تكون الكمية المستلمة أكبر من صفر.';
+  end if;
+
+  if p_max_capacity_qty is not null then
+    if p_max_capacity_qty <= 0 then
+      raise exception 'الحد الأقصى للباتش يجب أن يكون أكبر من صفر.';
+    end if;
+    v_clean_max := round(p_max_capacity_qty::numeric, 2);
+  end if;
+
+  select name into v_item_name from public.items where id = p_item_id;
+  if v_item_name is null then
+    raise exception 'الصنف المختار غير موجود.';
+  end if;
+
+  select * into v_existing from public.batches where upper(batch_code) = v_code for update;
+  if found then
+    if v_existing.item_id <> p_item_id then
+      raise exception 'رقم الباتش مستخدم بالفعل لصنف آخر.';
+    end if;
+    v_is_existing := true;
+    v_batch_id := v_existing.id;
+    v_effective_max := coalesce(v_clean_max, v_existing.max_capacity_qty);
+    v_next_received := round((v_existing.received_qty + p_quantity)::numeric, 2);
+
+    if v_effective_max is not null and v_next_received > v_effective_max then
+      raise exception 'الكمية تتجاوز الحد الأقصى للباتش (%). المتبقي لإتمام الحد الأقصى: %.',
+        v_effective_max, greatest(0, round((v_effective_max - v_existing.received_qty)::numeric, 2));
+    end if;
+
+    update public.batches
+    set received_qty = v_next_received,
+        max_capacity_qty = v_effective_max,
+        warehouse_location = coalesce(nullif(trim(p_warehouse_location), ''), warehouse_location),
+        updated_at = now()
+    where id = v_batch_id;
+  else
+    if v_clean_max is not null and round(p_quantity::numeric, 2) > v_clean_max then
+      raise exception 'الكمية المستلمة تتجاوز الحد الأقصى المحدد للباتش (%).', v_clean_max;
+    end if;
+
+    insert into public.batches (
+      batch_code, item_id, supplier, warehouse_location,
+      received_qty, manufactured_qty, packaged_qty, max_capacity_qty,
+      status, routing, production_date, expiry_date
+    ) values (
+      v_code,
+      p_item_id,
+      coalesce(nullif(trim(p_supplier), ''), 'مورد معتمد'),
+      coalesce(nullif(trim(p_warehouse_location), ''), 'منطقة الاستلام الرئيسية'),
+      round(p_quantity::numeric, 2),
+      0,
+      0,
+      v_clean_max,
+      'received',
+      'WAITING',
+      p_production_date,
+      p_expiry_date
+    )
+    returning id into v_batch_id;
+  end if;
+
+  insert into public.stage_movements (
+    batch_id, item_id, stage, quantity, shift, reference_no, notes, performed_by
+  ) values (
+    v_batch_id,
+    p_item_id,
+    'receiving',
+    round(p_quantity::numeric, 2),
+    nullif(trim(coalesce(p_shift, '')), ''),
+    nullif(trim(coalesce(p_reference_no, '')), ''),
+    nullif(trim(coalesce(p_notes, '')), ''),
+    v_uid
+  );
+
+  insert into public.audit_logs (actor_id, action, entity_type, entity_ref, details)
+  values (
+    v_uid,
+    case when v_is_existing then 'إضافة كمية مستلمة لباتش قائم' else 'تسجيل استلام باتش جديد' end,
+    'batch',
+    v_code,
+    format('استلام كمية %s من %s', round(p_quantity::numeric, 2), v_item_name)
+  );
+
+  return jsonb_build_object('batch_id', v_batch_id, 'batch_code', v_code);
+end;
+$$;
+
+grant execute on function public.record_receiving_tx(text, uuid, text, text, numeric, date, date, text, text, text, numeric) to authenticated;
 

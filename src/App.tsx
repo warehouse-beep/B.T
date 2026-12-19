@@ -63,6 +63,7 @@ import {
   splitBatchRecord,
   toggleAuditRoomActive,
   triggerEmergencyStopShip,
+  type BatchQualitySpecsUpdate,
   updateBatchesRouting,
   updateItemUnitCost,
   type AddManufacturingInput,
@@ -545,14 +546,15 @@ export default function App() {
   const handleUpdateRouting = async (
     batchIds: string[],
     routing: string,
-    note?: string
+    note?: string,
+    specs?: BatchQualitySpecsUpdate
   ): Promise<{ error?: string; message?: string }> => {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
     const batchCodes = state.batches.filter((b) => batchIds.includes(b.id)).map((b) => b.batchCode);
-    const result = updateBatchesRouting(state, currentUser, batchIds, routing, note);
+    const result = updateBatchesRouting(state, currentUser, batchIds, routing, note, specs);
     if (result.error) return { error: result.error };
     if (isSupabaseConfigured) {
-      return runAwaitedCloudMutation(dbUpdateBatchesRouting(currentUser, batchIds, batchCodes, routing, note));
+      return runAwaitedCloudMutation(dbUpdateBatchesRouting(currentUser, batchIds, batchCodes, routing, note, specs));
     }
     setState(result.nextState);
     return { message: result.message };

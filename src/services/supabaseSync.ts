@@ -13,6 +13,7 @@ import type {
   ItemCatalog,
   MovementType,
   PermissionKey,
+  PesticideEntry,
   StageMovement,
   StopShipOrder,
   UserRole,
@@ -20,7 +21,7 @@ import type {
   WorkOrder,
   WorkOrderStatus,
 } from '../types/domain';
-import { DEFAULT_ROUTING } from './dataService';
+import { computeMergedQualitySpecs, DEFAULT_ROUTING, sanitizePesticides, type BatchQualitySpecsUpdate } from './dataService';
 
 interface ProfileRow {
   id: string;
@@ -60,6 +61,10 @@ interface BatchRow {
   manufactured_qty: number | string;
   packaged_qty: number | string;
   remaining_qty: number | string;
+  max_capacity_qty?: number | string | null;
+  brix?: number | string | null;
+  pesticides_tested?: boolean | null;
+  pesticides?: PesticideEntry[] | null;
   status: BatchStatus;
   hold_reason: string | null;
   routing?: string | null;
@@ -457,6 +462,13 @@ export async function fetchSupabaseDatabaseState(): Promise<{
         manufacturedQty: toNum(b.manufactured_qty),
         packagedQty: toNum(b.packaged_qty),
         remainingQty: toNum(b.remaining_qty),
+        maxCapacityQty:
+          b.max_capacity_qty !== undefined && b.max_capacity_qty !== null
+            ? toNum(b.max_capacity_qty)
+            : undefined,
+        brix: b.brix !== undefined && b.brix !== null ? toNum(b.brix) : undefined,
+        pesticidesTested: Boolean(b.pesticides_tested) || (Array.isArray(b.pesticides) && b.pesticides.length > 0),
+        pesticides: Array.isArray(b.pesticides) ? sanitizePesticides(b.pesticides) : [],
         status: b.status,
         holdReason: b.hold_reason || undefined,
         routing: (b.routing || DEFAULT_ROUTING).trim() || DEFAULT_ROUTING,
@@ -688,6 +700,7 @@ export async function dbRecordReceiving(
     supplier: string;
     warehouseLocation: string;
     quantity: number;
+    maxCapacityQty?: number;
     productionDate: string;
     expiryDate: string;
     shift?: 'صباحية' | 'مسائية' | 'ليلية';
@@ -711,6 +724,7 @@ export async function dbRecordReceiving(
       p_shift: input.shift || null,
       p_reference_no: input.referenceNo?.trim() || null,
       p_notes: input.notes?.trim() || null,
+      p_max_capacity_qty: input.maxCapacityQty ?? null,
     });
 
     if (!rpcErr) {
@@ -739,31 +753,39 @@ export async function dbRecordReceiving(
       batchId = existingBatch.id as string;
       prevReceivedQty = toNum(existingBatch.received_qty);
       prevLocation = String(existingBatch.warehouse_location || '');
+      const updatePayload: Record<string, unknown> = {
+        received_qty: Number((prevReceivedQty + input.quantity).toFixed(2)),
+        warehouse_location: input.warehouseLocation.trim() || prevLocation,
+        updated_at: new Date().toISOString(),
+      };
+      if (input.maxCapacityQty !== undefined) {
+        updatePayload.max_capacity_qty = Number(input.maxCapacityQty.toFixed(2));
+      }
       const { error: updErr } = await client
         .from('batches')
-        .update({
-          received_qty: Number((prevReceivedQty + input.quantity).toFixed(2)),
-          warehouse_location: input.warehouseLocation.trim() || prevLocation,
-          updated_at: new Date().toISOString(),
-        })
+        .update(updatePayload)
         .eq('id', batchId);
       if (updErr) return { error: mapSupabaseErrorAr(updErr.message) };
     } else {
+      const insertPayload: Record<string, unknown> = {
+        batch_code: code,
+        item_id: input.itemId,
+        supplier: input.supplier.trim() || 'مورد معتمد',
+        warehouse_location: input.warehouseLocation.trim() || 'منطقة الاستلام الرئيسية',
+        received_qty: input.quantity,
+        manufactured_qty: 0,
+        packaged_qty: 0,
+        status: 'received',
+        routing: DEFAULT_ROUTING,
+        production_date: input.productionDate,
+        expiry_date: input.expiryDate,
+      };
+      if (input.maxCapacityQty !== undefined) {
+        insertPayload.max_capacity_qty = Number(input.maxCapacityQty.toFixed(2));
+      }
       const { data: batchData, error: batchErr } = await client
         .from('batches')
-        .insert({
-          batch_code: code,
-          item_id: input.itemId,
-          supplier: input.supplier.trim() || 'مورد معتمد',
-          warehouse_location: input.warehouseLocation.trim() || 'منطقة الاستلام الرئيسية',
-          received_qty: input.quantity,
-          manufactured_qty: 0,
-          packaged_qty: 0,
-          status: 'received',
-          routing: DEFAULT_ROUTING,
-          production_date: input.productionDate,
-          expiry_date: input.expiryDate,
-        })
+        .insert(insertPayload)
         .select('id')
         .single();
 
@@ -1053,34 +1075,59 @@ export async function dbUpdateBatchesRouting(
   batchIds: string[],
   batchCodes: string[],
   rawRouting: string,
-  note?: string
+  note?: string,
+  specs?: BatchQualitySpecsUpdate
 ): Promise<{ error?: string; message?: string }> {
   try {
     const client = requireClient();
     const cleaned = rawRouting.trim() ? rawRouting.trim().toUpperCase() : DEFAULT_ROUTING;
     const now = new Date().toISOString();
 
+    const updatePayload: Record<string, unknown> = {
+      routing: cleaned,
+      routing_note: note?.trim() || null,
+      routing_updated_at: now,
+      routing_updated_by_name: actor.name,
+      updated_at: now,
+    };
+
+    const cleanPesticides = specs?.pesticides !== undefined ? sanitizePesticides(specs.pesticides) : undefined;
+    if (specs?.brix !== undefined) {
+      updatePayload.brix = specs.brix === null ? null : Number(specs.brix.toFixed(2));
+    }
+    if (cleanPesticides !== undefined) {
+      updatePayload.pesticides = cleanPesticides;
+      updatePayload.pesticides_tested = cleanPesticides.length > 0 ? true : Boolean(specs?.pesticidesTested);
+    } else if (specs?.pesticidesTested !== undefined) {
+      updatePayload.pesticides_tested = specs.pesticidesTested;
+    }
+    if (specs?.maxCapacityQty !== undefined) {
+      updatePayload.max_capacity_qty = specs.maxCapacityQty === null ? null : Number(specs.maxCapacityQty.toFixed(2));
+    }
+
     const { error } = await client
       .from('batches')
-      .update({
-        routing: cleaned,
-        routing_note: note?.trim() || null,
-        routing_updated_at: now,
-        routing_updated_by_name: actor.name,
-        updated_at: now,
-      })
+      .update(updatePayload)
       .in('id', batchIds);
 
     if (error) return { error: mapSupabaseErrorAr(error.message) };
 
+    const extraParts: string[] = [];
+    if (specs?.brix !== undefined && specs.brix !== null) extraParts.push(`Brix: ${specs.brix}%`);
+    if (cleanPesticides !== undefined) extraParts.push(`المبيدات: ${cleanPesticides.length}`);
+    if (specs?.maxCapacityQty !== undefined && specs.maxCapacityQty !== null) {
+      extraParts.push(`الحد الأقصى: ${specs.maxCapacityQty}`);
+    }
+    const extraSuffix = extraParts.length > 0 ? ` [${extraParts.join(' · ')}]` : '';
+
     await writeAuditSupabase(
       actor.id,
-      batchIds.length > 1 ? 'توجيه جماعي للباتشات' : 'تحديث توجيه باتش',
+      batchIds.length > 1 ? 'توجيه جماعي للباتشات' : 'تحديث توجيه ومواصفات باتش',
       'batch',
       batchCodes.join(', '),
-      `تم تغيير التوجيه إلى ${cleaned}${note?.trim() ? ` — ${note.trim()}` : ''}`
+      `تم تغيير التوجيه إلى ${cleaned}${extraSuffix}${note?.trim() ? ` — ${note.trim()}` : ''}`
     );
-    return { message: `تم تحديث التوجيه إلى ${cleaned} لعدد ${batchIds.length} باتش.` };
+    return { message: `تم تحديث ${batchIds.length === 1 ? 'الباتش' : `${batchIds.length} باتش`} (${cleaned}) وحفظه في السحابة.` };
   } catch (err) {
     return { error: mapSupabaseErrorAr(err instanceof Error ? err.message : 'تعذر تحديث التوجيه.') };
   }
@@ -1408,7 +1455,7 @@ export async function dbSplitBatch(
     const nextSourceMfg = isPostMfg ? Math.max(0, Number((source.manufacturedQty - splitQty).toFixed(2))) : 0;
     const nextSourceRemaining = Math.max(0, Number((source.remainingQty - splitQty).toFixed(2)));
 
-    const { error: insertErr } = await client.from('batches').insert({
+    const insertSplitPayload: Record<string, unknown> = {
       batch_code: childCode,
       item_id: source.itemId,
       supplier: source.supplier,
@@ -1426,7 +1473,12 @@ export async function dbSplitBatch(
       doc_version: 1,
       production_date: source.productionDate,
       expiry_date: source.expiryDate,
-    });
+    };
+    if (source.brix !== undefined) insertSplitPayload.brix = source.brix;
+    if (source.pesticidesTested) insertSplitPayload.pesticides_tested = true;
+    if (source.pesticides && source.pesticides.length > 0) insertSplitPayload.pesticides = source.pesticides;
+
+    const { error: insertErr } = await client.from('batches').insert(insertSplitPayload);
     if (insertErr) return { error: mapSupabaseErrorAr(insertErr.message) };
 
     const { error: updErr } = await client
@@ -1474,7 +1526,8 @@ export async function dbMergeBatches(
     const cleanRouting = targetRouting.trim() ? targetRouting.trim().toUpperCase() : DEFAULT_ROUTING;
     const now = new Date().toISOString();
 
-    const { error: insertErr } = await client.from('batches').insert({
+    const mergedSpecs = computeMergedQualitySpecs(sources);
+    const insertMergePayload: Record<string, unknown> = {
       batch_code: cleanCode,
       item_id: sources[0].itemId,
       supplier: Array.from(new Set(sources.map((s) => s.supplier))).join(' + '),
@@ -1492,7 +1545,12 @@ export async function dbMergeBatches(
       doc_version: 1,
       production_date: earliestProd,
       expiry_date: earliestExpiry,
-    });
+    };
+    if (mergedSpecs.brix !== undefined) insertMergePayload.brix = mergedSpecs.brix;
+    if (mergedSpecs.pesticidesTested) insertMergePayload.pesticides_tested = true;
+    if (mergedSpecs.pesticides.length > 0) insertMergePayload.pesticides = mergedSpecs.pesticides;
+
+    const { error: insertErr } = await client.from('batches').insert(insertMergePayload);
     if (insertErr) return { error: mapSupabaseErrorAr(insertErr.message) };
 
     for (const s of sources) {

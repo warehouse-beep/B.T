@@ -312,6 +312,21 @@ export const TraceabilityAndRecallView: React.FC<TraceabilityAndRecallViewProps>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 الإنتاج: {formatDateAr(blast.rootBatch.productionDate)} · الصلاحية: {formatDateAr(blast.rootBatch.expiryDate)}
                 {' · '}الرصيد الحر: <span className="font-mono font-semibold">{formatNumber(getBatchFreeQty(blast.rootBatch))}</span>
+                {typeof blast.rootBatch.brix === 'number' && (
+                  <>
+                    {' · '}Brix: <span className="font-mono font-semibold">{blast.rootBatch.brix}%</span>
+                  </>
+                )}
+                {(blast.rootBatch.pesticidesTested || (blast.rootBatch.pesticides?.length ?? 0) > 0) && (
+                  <>
+                    {' · '}المبيدات:{' '}
+                    <span className="font-mono font-semibold">
+                      {(blast.rootBatch.pesticides?.length ?? 0) === 0
+                        ? 'خالٍ (0)'
+                        : `${blast.rootBatch.pesticides!.length} (${blast.rootBatch.pesticides!.map((p) => `${p.name} ${p.concentration} ppm`).join('، ')})`}
+                    </span>
+                  </>
+                )}
                 {blast.rootBatch.allocatedQty ? (
                   <>
                     {' · '}المحجوز: <span className="font-mono font-semibold">{formatNumber(blast.rootBatch.allocatedQty)}</span>

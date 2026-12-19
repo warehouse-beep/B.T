@@ -29,6 +29,7 @@ import {
   getBatchRouting,
   getDaysUntil,
   getUniqueRoutings,
+  type BatchQualitySpecsUpdate,
 } from '../services/dataService';
 import { ROLE_META } from '../data/seed';
 import { BatchBarcodeSvg } from './BatchBarcodeSvg';
@@ -67,7 +68,12 @@ interface BatchDetailDrawerProps {
   currentUser: AppUser;
   onClose: () => void;
   onToggleHold: (batchId: string, hold: boolean, reason: string) => void;
-  onUpdateRouting: (batchIds: string[], routing: string, note?: string) => ActionResult | Promise<ActionResult>;
+  onUpdateRouting: (
+    batchIds: string[],
+    routing: string,
+    note?: string,
+    specs?: BatchQualitySpecsUpdate
+  ) => ActionResult | Promise<ActionResult>;
   onOpenItem: (itemId: string) => void;
   onSplitBatch?: (batchId: string, splitQty: number, suffix: string, routing: string, reason: string) => ActionResult | Promise<ActionResult>;
   onAllocateBatch?: (batchId: string, qty: number, workOrderCode: string) => ActionResult | Promise<ActionResult>;
@@ -99,6 +105,8 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
   const [editingRouting, setEditingRouting] = useState(false);
   const [routingDraft, setRoutingDraft] = useState('');
   const [routingNoteDraft, setRoutingNoteDraft] = useState('');
+  const [brixDraft, setBrixDraft] = useState('');
+  const [maxCapDraft, setMaxCapDraft] = useState('');
 
   // Allocation & Split inline forms
   const [showAllocForm, setShowAllocForm] = useState(false);
@@ -548,6 +556,72 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
             </div>
           </dl>
 
+          {/* Max Batch Limit & Quality Lab Specs (Brix & Pesticides) */}
+          <div className="space-y-3 rounded-lg border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900/60">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-900 dark:text-white">مواصفات الجودة والحد الأقصى للباتش</span>
+              <span className="font-mono font-semibold text-[#0F766E] dark:text-teal-400">
+                Brix: {typeof batch.brix === 'number' ? `${batch.brix}%` : 'غير مسجل'}
+              </span>
+            </div>
+
+            {typeof batch.maxCapacityQty === 'number' && batch.maxCapacityQty > 0 && (
+              <div className="space-y-1.5 rounded-md border border-slate-100 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-800/40">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-slate-600 dark:text-slate-300">
+                    الحد الأقصى للباتش: <strong className="font-mono">{formatNumber(batch.maxCapacityQty)} {item?.unit}</strong>
+                  </span>
+                  <span className="font-mono font-bold text-[#0F766E] dark:text-teal-400">
+                    {batch.receivedQty >= batch.maxCapacityQty
+                      ? 'مكتمل الحد الأقصى'
+                      : `يلزم لإتمام الحد: ${formatNumber(Math.max(0, Number((batch.maxCapacityQty - batch.receivedQty).toFixed(2))))} ${item?.unit || ''}`}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                  <div
+                    className="h-full bg-[#0F766E]"
+                    style={{
+                      width: `${Math.min(100, Math.round((batch.receivedQty / batch.maxCapacityQty) * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="border-t border-slate-100 pt-2.5 dark:border-slate-800">
+              {(() => {
+                const pests = batch.pesticides || [];
+                const isTested = Boolean(batch.pesticidesTested) || pests.length > 0;
+                if (!isTested) {
+                  return <div className="text-slate-400">تحليل المبيدات: لم يُفحص بعد (يمكن إدخال التحليل من صفحة توجيه الباتشات).</div>;
+                }
+                if (pests.length === 0) {
+                  return <div className="font-semibold text-emerald-700 dark:text-emerald-400">تحليل المبيدات: تم الفحص — خالٍ تماماً من المبيدات (0)</div>;
+                }
+                return (
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-amber-700 dark:text-amber-400">
+                      المبيدات المكتشفة ({pests.length}):
+                    </div>
+                    <div className="grid gap-1.5 sm:grid-cols-2">
+                      {pests.map((p, idx) => (
+                        <div
+                          key={`${p.name}-${idx}`}
+                          className="flex items-center justify-between rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800/60"
+                        >
+                          <span className="font-medium text-slate-800 dark:text-slate-100">{p.name}</span>
+                          <span dir="ltr" className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                            {p.concentration} ppm
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+
           {/* Routing Panel */}
           <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-800/40">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -561,6 +635,8 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                   onClick={() => {
                     setRoutingDraft(currentRouting === DEFAULT_ROUTING ? '' : currentRouting);
                     setRoutingNoteDraft(batch.routingNote || '');
+                    setBrixDraft(batch.brix !== undefined ? String(batch.brix) : '');
+                    setMaxCapDraft(batch.maxCapacityQty !== undefined ? String(batch.maxCapacityQty) : '');
                     setEditingRouting(true);
                   }}
                   className="no-print min-h-[34px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
@@ -581,7 +657,11 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  const res = await onUpdateRouting([batch.id], routingDraft, routingNoteDraft);
+                  const specs: BatchQualitySpecsUpdate = {
+                    brix: brixDraft.trim() === '' ? null : Number(brixDraft),
+                    maxCapacityQty: maxCapDraft.trim() === '' ? null : Number(maxCapDraft),
+                  };
+                  const res = await onUpdateRouting([batch.id], routingDraft, routingNoteDraft, specs);
                   if (res.error) {
                     setActionFeedback({ type: 'err', text: res.error });
                   } else {
@@ -605,6 +685,29 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                     <option key={s} value={s} />
                   ))}
                 </datalist>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="100"
+                    dir="ltr"
+                    value={brixDraft}
+                    onChange={(e) => setBrixDraft(e.target.value)}
+                    placeholder="Brix %"
+                    className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-left font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    dir="ltr"
+                    value={maxCapDraft}
+                    onChange={(e) => setMaxCapDraft(e.target.value)}
+                    placeholder="الحد الأقصى للباتش"
+                    className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-left font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
                 <input
                   type="text"
                   value={routingNoteDraft}

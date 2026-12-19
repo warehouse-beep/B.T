@@ -74,6 +74,11 @@ export type BatchStatus =
   | 'completed'      // مكتمل الصرف
   | 'on_hold';       // موقوف للجودة من قبل المشرف أو المدير
 
+export interface PesticideEntry {
+  name: string;
+  concentration: number; // mg/kg (ppm)
+}
+
 export interface BatchRecord {
   id: string;
   batchCode: string;
@@ -84,6 +89,10 @@ export interface BatchRecord {
   manufacturedQty: number;
   packagedQty: number;
   remainingQty: number; // Calculated from manufacturedQty - packagedQty (or receivedQty before mfg)
+  maxCapacityQty?: number;
+  brix?: number;
+  pesticidesTested?: boolean;
+  pesticides?: PesticideEntry[];
   status: BatchStatus;
   holdReason?: string;
   routing?: string;
