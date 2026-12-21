@@ -28,6 +28,7 @@ import {
   computeMergedQualitySpecs,
   DEFAULT_ROUTING,
   isAuditRoomExpired,
+  resolveOperationTimestamp,
   sanitizeAuditCode,
   sanitizePesticides,
   type BatchQualitySpecsUpdate,
@@ -730,6 +731,7 @@ export async function dbRecordReceiving(
     expiryDate: string;
     shift?: 'صباحية' | 'مسائية' | 'ليلية';
     referenceNo?: string;
+    operationDate?: string;
     notes?: string;
   }
 ): Promise<{ error?: string; message?: string }> {
@@ -737,6 +739,8 @@ export async function dbRecordReceiving(
     const client = requireClient();
     const code = input.batchCode.trim().toUpperCase();
     const cleanGrade = input.grade?.trim() || null;
+    const opDate = resolveOperationTimestamp(input.operationDate);
+    if (opDate.error) return { error: opDate.error };
 
     // Try atomic SQL transaction RPC first
     const { error: rpcErr } = await client.rpc('record_receiving_tx', {
@@ -752,6 +756,7 @@ export async function dbRecordReceiving(
       p_notes: input.notes?.trim() || null,
       p_max_capacity_qty: input.maxCapacityQty ?? null,
       p_grade: cleanGrade,
+      p_operation_at: opDate.isChangedOrCustom ? opDate.iso : null,
     });
 
     if (!rpcErr) {
@@ -836,6 +841,7 @@ export async function dbRecordReceiving(
       performed_by: actor.id,
     };
     if (cleanGrade) mvRecPayload.grade = cleanGrade;
+    if (opDate.isChangedOrCustom) mvRecPayload.created_at = opDate.iso;
     const { error: mvErr } = await client.from('stage_movements').insert(mvRecPayload);
 
     if (mvErr) {
@@ -873,6 +879,7 @@ export async function dbRecordManufacturing(
     location?: string;
     lineName: string;
     shift: 'صباحية' | 'مسائية' | 'ليلية';
+    operationDate?: string;
     notes?: string;
   }
 ): Promise<{ error?: string; message?: string }> {
@@ -881,6 +888,8 @@ export async function dbRecordManufacturing(
     const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
     const cleanNature = input.itemNature?.trim() || null;
     const cleanGrade = input.grade?.trim() || null;
+    const opDate = resolveOperationTimestamp(input.operationDate);
+    if (opDate.error) return { error: opDate.error };
 
     const { error: rpcErr } = await client.rpc('record_manufacturing_tx', {
       p_batch_id: batch.id,
@@ -891,6 +900,7 @@ export async function dbRecordManufacturing(
       p_location: resolvedLocation,
       p_grade: cleanGrade,
       p_item_nature: cleanNature,
+      p_operation_at: opDate.isChangedOrCustom ? opDate.iso : null,
     });
 
     if (!rpcErr) {
@@ -932,6 +942,7 @@ export async function dbRecordManufacturing(
     };
     if (cleanNature) mvMfgPayload.item_nature = cleanNature;
     if (cleanGrade) mvMfgPayload.grade = cleanGrade;
+    if (opDate.isChangedOrCustom) mvMfgPayload.created_at = opDate.iso;
     const { error: mvErr } = await client.from('stage_movements').insert(mvMfgPayload);
     if (mvErr) {
       await client
@@ -981,6 +992,7 @@ export async function dbRecordPackaging(
     location?: string;
     lineName?: string;
     shift?: 'صباحية' | 'مسائية' | 'ليلية';
+    operationDate?: string;
     notes?: string;
   }
 ): Promise<{ error?: string; message?: string }> {
@@ -991,6 +1003,8 @@ export async function dbRecordPackaging(
     const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
     const cleanNature = input.itemNature?.trim() || null;
     const cleanGrade = input.grade?.trim() || null;
+    const opDate = resolveOperationTimestamp(input.operationDate);
+    if (opDate.error) return { error: opDate.error };
 
     // 1. Try atomic PostgreSQL RPC transaction first
     const { error: rpcErr } = await client.rpc('record_packaging_tx', {
@@ -1003,6 +1017,7 @@ export async function dbRecordPackaging(
       p_location: resolvedLocation,
       p_grade: cleanGrade,
       p_item_nature: cleanNature,
+      p_operation_at: opDate.isChangedOrCustom ? opDate.iso : null,
     });
 
     if (!rpcErr) {
@@ -1041,6 +1056,7 @@ export async function dbRecordPackaging(
     };
     if (cleanNature) mvPkgPayload.item_nature = cleanNature;
     if (cleanGrade) mvPkgPayload.grade = cleanGrade;
+    if (opDate.isChangedOrCustom) mvPkgPayload.created_at = opDate.iso;
     const { data: mvInserted, error: mvErr } = await client
       .from('stage_movements')
       .insert(mvPkgPayload)
@@ -1526,6 +1542,8 @@ export async function dbUpdateStageMovement(
     const cleanShift = input.shift !== undefined ? input.shift || null : mv.shift || null;
     const cleanRef = input.referenceNo !== undefined ? input.referenceNo.trim() || null : mv.referenceNo || null;
     const cleanNotes = input.notes !== undefined ? input.notes.trim() || null : mv.notes || null;
+    const opDate = resolveOperationTimestamp(input.operationDate, mv.createdAt);
+    if (opDate.error) return { error: opDate.error };
 
     const { error: rpcErr } = await client.rpc('update_stage_movement_tx', {
       p_movement_id: mv.id,
@@ -1538,6 +1556,7 @@ export async function dbUpdateStageMovement(
       p_reference_no: cleanRef,
       p_notes: cleanNotes,
       p_item_nature: cleanNature,
+      p_operation_at: opDate.isChangedOrCustom ? opDate.iso : null,
     });
     if (!rpcErr) {
       return { message: `تم تعديل العملية للباتش ${batch.batchCode} وإعادة حساب الأرصدة في السحابة.` };
@@ -1575,6 +1594,7 @@ export async function dbUpdateStageMovement(
       notes: cleanNotes,
     };
     if (cleanNature || mv.itemNature) mvUpdatePayload.item_nature = cleanNature;
+    if (opDate.isChangedOrCustom) mvUpdatePayload.created_at = opDate.iso;
 
     const { error: mvErr } = await client
       .from('stage_movements')
@@ -1608,6 +1628,7 @@ export async function dbUpdateStageMovement(
         notes: mv.notes || null,
       };
       if (cleanNature || mv.itemNature) rollbackPayload.item_nature = mv.itemNature || null;
+      if (opDate.isChangedOrCustom) rollbackPayload.created_at = mv.createdAt;
       await client
         .from('stage_movements')
         .update(rollbackPayload)

@@ -72,6 +72,7 @@ interface BatchDetailDrawerProps {
   canRoute: boolean;
   canEditMaxLimit?: boolean;
   canEditOperations?: boolean;
+  canEditOperationDate?: boolean;
   canGenealogy?: boolean;
   canAllocate?: boolean;
   canViewFinance?: boolean;
@@ -101,6 +102,7 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
   canRoute,
   canEditMaxLimit = false,
   canEditOperations = false,
+  canEditOperationDate = false,
   canGenealogy = false,
   canAllocate = false,
   canViewFinance = false,
@@ -136,6 +138,7 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
 
   if (!batch) return null;
 
+  const canOpenEditModal = canEditOperations || canEditOperationDate;
   const currentRouting = getBatchRouting(batch);
   const routingSuggestions = Array.from(new Set(['EU', 'FDA', 'DROP', DEFAULT_ROUTING, ...getUniqueRoutings(allBatches)]));
   const gradeBalances = getBatchGradeBalances(movements, batch.id);
@@ -984,16 +987,16 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                             <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-white">
                               {formatNumber(mv.quantity)} {mv.unit}
                             </span>
-                            {canEditOperations && onEditMovement && (
+                            {canOpenEditModal && onEditMovement && (
                               <button
                                 type="button"
                                 onClick={() => setEditingMovement(mv)}
-                                title="تعديل العملية"
-                                aria-label="تعديل العملية"
+                                title={canEditOperations ? 'تعديل العملية' : 'تعديل تاريخ العملية'}
+                                aria-label={canEditOperations ? 'تعديل العملية' : 'تعديل تاريخ العملية'}
                                 className="no-print inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
                               >
                                 <Pencil className="h-3 w-3" />
-                                <span>تعديل</span>
+                                <span>{canEditOperations ? 'تعديل' : 'التاريخ'}</span>
                               </button>
                             )}
                           </div>
@@ -1049,12 +1052,14 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
         </div>
       </div>
 
-      {canEditOperations && onEditMovement && (
+      {canOpenEditModal && onEditMovement && (
         <EditMovementModal
           movement={editingMovement}
           locations={uniqueLocations}
           grades={uniqueGrades}
           itemNatures={uniqueNatures}
+          canEditFields={canEditOperations}
+          canEditDate={canEditOperationDate}
           onClose={() => setEditingMovement(null)}
           onSave={async (movementId, input) => {
             const res = await onEditMovement(movementId, input);

@@ -1645,6 +1645,7 @@ export default function App() {
         canRoute={hasPermission(currentUser, state.rolePermissions, 'manage_batch_routing')}
         canEditMaxLimit={hasPermission(currentUser, state.rolePermissions, 'manage_batch_max_limit')}
         canEditOperations={hasPermission(currentUser, state.rolePermissions, 'edit_operations')}
+        canEditOperationDate={hasPermission(currentUser, state.rolePermissions, 'edit_operation_date')}
         canGenealogy={hasPermission(currentUser, state.rolePermissions, 'manage_batch_genealogy')}
         canAllocate={hasPermission(currentUser, state.rolePermissions, 'manage_allocations')}
         canViewFinance={hasPermission(currentUser, state.rolePermissions, 'view_financial_impact')}

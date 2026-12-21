@@ -28,7 +28,8 @@ export type PermissionKey =
   | 'manage_permissions'
   | 'view_audit_log'
   | 'edit_item_name'
-  | 'edit_operations';
+  | 'edit_operations'
+  | 'edit_operation_date';
 
 export interface RoleMetadata {
   key: UserRole;

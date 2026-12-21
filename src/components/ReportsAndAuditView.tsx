@@ -56,6 +56,8 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
   const canAudit = hasPermission(currentUser, state.rolePermissions, 'view_audit_log');
   const canViewFinance = hasPermission(currentUser, state.rolePermissions, 'view_financial_impact');
   const canEditOperations = hasPermission(currentUser, state.rolePermissions, 'edit_operations');
+  const canEditOperationDate = hasPermission(currentUser, state.rolePermissions, 'edit_operation_date');
+  const canOpenEditModal = canEditOperations || canEditOperationDate;
 
   const [activeTab, setActiveTab] = useState<ReportTab>('consolidated');
   const [locationFilter, setLocationFilter] = useState<string>('all');
@@ -921,7 +923,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                       <th className="px-3 py-3">الخط / أمر الشغل</th>
                       <th className="px-3 py-3 text-left">الكمية</th>
                       <th className="px-3 py-3">المسؤول</th>
-                      {canEditOperations && onEditMovement && <th className="no-print px-3 py-3 text-center">تعديل</th>}
+                      {canOpenEditModal && onEditMovement && <th className="no-print px-3 py-3 text-center">{canEditOperations ? 'تعديل' : 'التاريخ'}</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -951,7 +953,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                             {formatNumber(m.quantity)} {m.unit}
                           </td>
                           <td className="px-3 py-3 text-slate-600 dark:text-slate-300">{m.performedByName}</td>
-                          {canEditOperations && onEditMovement && (
+                          {canOpenEditModal && onEditMovement && (
                             <td className="no-print px-3 py-3 text-center">
                               <button
                                 type="button"
@@ -959,7 +961,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                                 className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:text-slate-300"
                               >
                                 <Pencil className="h-3 w-3" />
-                                <span>تعديل</span>
+                                <span>{canEditOperations ? 'تعديل' : 'التاريخ'}</span>
                               </button>
                             </td>
                           )}
@@ -1066,7 +1068,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                     <th className="px-4 py-3">الصلاحية</th>
                     <th className="px-4 py-3 text-left">الكمية</th>
                     <th className="px-4 py-3">المسؤول</th>
-                    {canEditOperations && onEditMovement && <th className="no-print px-3 py-3 text-center">تعديل</th>}
+                    {canOpenEditModal && onEditMovement && <th className="no-print px-3 py-3 text-center">{canEditOperations ? 'تعديل' : 'التاريخ'}</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1088,7 +1090,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                           {formatNumber(m.quantity)} {m.unit}
                         </td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.performedByName}</td>
-                        {canEditOperations && onEditMovement && (
+                        {canOpenEditModal && onEditMovement && (
                           <td className="no-print px-3 py-3 text-center">
                             <button
                               type="button"
@@ -1096,7 +1098,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                               className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:text-slate-300"
                             >
                               <Pencil className="h-3 w-3" />
-                              <span>تعديل</span>
+                              <span>{canEditOperations ? 'تعديل' : 'التاريخ'}</span>
                             </button>
                           </td>
                         )}
@@ -1180,7 +1182,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                       <th className="px-4 py-3 text-left">الكمية المصنّعة</th>
                       <th className="px-4 py-3 text-left">نسبة الكفاءة</th>
                       <th className="px-4 py-3">المسؤول</th>
-                      {canEditOperations && onEditMovement && <th className="no-print px-3 py-3 text-center">تعديل</th>}
+                      {canOpenEditModal && onEditMovement && <th className="no-print px-3 py-3 text-center">{canEditOperations ? 'تعديل' : 'التاريخ'}</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1206,7 +1208,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                             {yieldPct ? `${yieldPct}%` : '—'}
                           </td>
                           <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.performedByName}</td>
-                          {canEditOperations && onEditMovement && (
+                          {canOpenEditModal && onEditMovement && (
                             <td className="no-print px-3 py-3 text-center">
                               <button
                                 type="button"
@@ -1214,7 +1216,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                                 className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:text-slate-300"
                               >
                                 <Pencil className="h-3 w-3" />
-                                <span>تعديل</span>
+                                <span>{canEditOperations ? 'تعديل' : 'التاريخ'}</span>
                               </button>
                             </td>
                           )}
@@ -1256,7 +1258,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                     <th className="px-4 py-3">الوردية</th>
                     <th className="px-4 py-3 text-left">الكمية المنصرفة</th>
                     <th className="px-4 py-3">المسؤول</th>
-                    {canEditOperations && onEditMovement && <th className="no-print px-3 py-3 text-center">تعديل</th>}
+                    {canOpenEditModal && onEditMovement && <th className="no-print px-3 py-3 text-center">{canEditOperations ? 'تعديل' : 'التاريخ'}</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1281,7 +1283,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                           {formatNumber(m.quantity)} {m.unit}
                         </td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.performedByName}</td>
-                        {canEditOperations && onEditMovement && (
+                        {canOpenEditModal && onEditMovement && (
                           <td className="no-print px-3 py-3 text-center">
                             <button
                               type="button"
@@ -1289,7 +1291,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                               className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:text-slate-300"
                             >
                               <Pencil className="h-3 w-3" />
-                              <span>تعديل</span>
+                              <span>{canEditOperations ? 'تعديل' : 'التاريخ'}</span>
                             </button>
                           </td>
                         )}
@@ -1419,12 +1421,14 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
         <div className="border-t border-slate-400 pt-2">اعتماد المشرف العام</div>
       </div>
 
-      {canEditOperations && onEditMovement && (
+      {canOpenEditModal && onEditMovement && (
         <EditMovementModal
           movement={editingMovement}
           locations={uniqueLocations}
           grades={uniqueGrades}
           itemNatures={uniqueNatures}
+          canEditFields={canEditOperations}
+          canEditDate={canEditOperationDate}
           onClose={() => setEditingMovement(null)}
           onSave={onEditMovement}
         />

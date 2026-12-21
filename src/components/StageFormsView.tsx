@@ -20,6 +20,7 @@ import {
   getBatchGradeBalances,
   getBatchNatureBalances,
   getBatchRouting,
+  getTodayDateInputValue,
   getUniqueGrades,
   getUniqueItemNatures,
   getUniqueLocations,
@@ -77,6 +78,8 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const canCreateItem = hasPermission(currentUser, state.rolePermissions, 'create_item');
   const canEditMaxLimit = hasPermission(currentUser, state.rolePermissions, 'manage_batch_max_limit');
   const canEditOperations = hasPermission(currentUser, state.rolePermissions, 'edit_operations');
+  const canEditOperationDate = hasPermission(currentUser, state.rolePermissions, 'edit_operation_date');
+  const canOpenEditModal = canEditOperations || canEditOperationDate;
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -108,6 +111,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const [recShift, setRecShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('صباحية');
   const [recProdDate, setRecProdDate] = useState(today());
   const [recExpiryDate, setRecExpiryDate] = useState(nextYear());
+  const [recOpDate, setRecOpDate] = useState(getTodayDateInputValue());
   const [recNotes, setRecNotes] = useState('');
 
   // Manufacturing state (supports splitting output across multiple item natures / grades in one run)
@@ -122,6 +126,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const [mfgLocation, setMfgLocation] = useState('');
   const [mfgLine, setMfgLine] = useState('');
   const [mfgShift, setMfgShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('صباحية');
+  const [mfgOpDate, setMfgOpDate] = useState(getTodayDateInputValue());
   const [mfgNotes, setMfgNotes] = useState('');
 
   // Packaging state
@@ -137,6 +142,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const [pkgLocation, setPkgLocation] = useState('');
   const [pkgLine, setPkgLine] = useState('خط التعبئة الآلي 1');
   const [pkgShift, setPkgShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('مسائية');
+  const [pkgOpDate, setPkgOpDate] = useState(getTodayDateInputValue());
   const [pkgNotes, setPkgNotes] = useState('');
 
   const uniqueLocations = useMemo(
@@ -291,6 +297,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
         shift: recShift,
         productionDate: recProdDate,
         expiryDate: recExpiryDate,
+        operationDate: canEditOperationDate ? recOpDate : undefined,
         notes: recNotes,
       });
       if (res.error) {
@@ -337,6 +344,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
           location: resolvedLocation,
           lineName: mfgLine,
           shift: mfgShift,
+          operationDate: canEditOperationDate ? mfgOpDate : undefined,
           notes: mfgNotes,
         });
         if (res.error) {
@@ -387,6 +395,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
         location: pkgLocation.trim() || selectedPkgBatch?.warehouseLocation || 'الموقع الرئيسي',
         lineName: pkgLine,
         shift: pkgShift,
+        operationDate: canEditOperationDate ? pkgOpDate : undefined,
         notes: pkgNotes,
       });
       if (res.error) {
@@ -1012,6 +1021,25 @@ export const StageFormsView: React.FC<StageFormProps> = ({
               </div>
 
               <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  تاريخ العملية (الاستلام)
+                </label>
+                <input
+                  type="date"
+                  required={canEditOperationDate}
+                  disabled={!canEditOperationDate}
+                  value={canEditOperationDate ? recOpDate : getTodayDateInputValue()}
+                  onChange={(e) => setRecOpDate(e.target.value)}
+                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
+                />
+                {!canEditOperationDate && (
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    وفق الصلاحيات الحالية: تُسجّل العملية بتاريخ اليوم تلقائياً.
+                  </p>
+                )}
+              </div>
+
+              <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">ملاحظات الفحص الأولي</label>
                 <textarea
                   rows={2}
@@ -1268,6 +1296,25 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                     <option value="ليلية">ليلية</option>
                   </select>
                 </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  تاريخ العملية (التصنيع)
+                </label>
+                <input
+                  type="date"
+                  required={canEditOperationDate}
+                  disabled={!canEditOperationDate}
+                  value={canEditOperationDate ? mfgOpDate : getTodayDateInputValue()}
+                  onChange={(e) => setMfgOpDate(e.target.value)}
+                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
+                />
+                {!canEditOperationDate && (
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    وفق الصلاحيات الحالية: تُسجّل العملية بتاريخ اليوم تلقائياً.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -1531,6 +1578,25 @@ export const StageFormsView: React.FC<StageFormProps> = ({
               </div>
 
               <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  تاريخ العملية (التعبئة والصرف)
+                </label>
+                <input
+                  type="date"
+                  required={canEditOperationDate}
+                  disabled={!canEditOperationDate}
+                  value={canEditOperationDate ? pkgOpDate : getTodayDateInputValue()}
+                  onChange={(e) => setPkgOpDate(e.target.value)}
+                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
+                />
+                {!canEditOperationDate && (
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    وفق الصلاحيات الحالية: تُسجّل العملية بتاريخ اليوم تلقائياً.
+                  </p>
+                )}
+              </div>
+
+              <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">ملاحظات التعبئة</label>
                 <textarea
                   rows={2}
@@ -1647,16 +1713,16 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                         )}
                       </div>
                     </button>
-                    {canEditOperations && onEditMovement && (
+                    {canOpenEditModal && onEditMovement && (
                       <button
                         type="button"
                         onClick={() => setEditingMovement(mv)}
-                        title="تعديل العملية"
-                        aria-label="تعديل العملية"
+                        title={canEditOperations ? 'تعديل العملية' : 'تعديل تاريخ العملية'}
+                        aria-label={canEditOperations ? 'تعديل العملية' : 'تعديل تاريخ العملية'}
                         className="mt-1 inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                       >
                         <Pencil className="h-3.5 w-3.5" />
-                        <span className="hidden sm:inline">تعديل</span>
+                        <span className="hidden sm:inline">{canEditOperations ? 'تعديل' : 'التاريخ'}</span>
                       </button>
                     )}
                   </li>
@@ -1685,12 +1751,14 @@ export const StageFormsView: React.FC<StageFormProps> = ({
         ))}
       </datalist>
 
-      {canEditOperations && onEditMovement && (
+      {canOpenEditModal && onEditMovement && (
         <EditMovementModal
           movement={editingMovement}
           locations={uniqueLocations}
           grades={uniqueGrades}
           itemNatures={uniqueNatures}
+          canEditFields={canEditOperations}
+          canEditDate={canEditOperationDate}
           onClose={() => setEditingMovement(null)}
           onSave={async (movementId, input) => {
             const res = await onEditMovement(movementId, input);

@@ -193,6 +193,12 @@ export const PERMISSION_CATALOG: PermissionMeta[] = [
     category: 'الرقابة والجودة',
     description: 'تعديل كمية أو درجة أو موقع أو خط أو ملاحظات أي حركة استلام أو تصنيع أو تعبئة مسجلة مع إعادة حساب الأرصدة تلقائياً.',
   },
+  {
+    key: 'edit_operation_date',
+    label: 'تحديد وتعديل تاريخ العمليات',
+    category: 'الرقابة والجودة',
+    description: 'السماح بإدخال تاريخ مخصص (غير تاريخ اليوم) عند تسجيل عمليات الاستلام والتصنيع والتعبئة، أو تعديل تاريخ أي عملية مسجلة مسبقاً.',
+  },
 ];
 
 export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {

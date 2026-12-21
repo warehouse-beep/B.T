@@ -401,6 +401,93 @@ export function formatDateTimeAr(iso: string): string {
   }).format(d);
 }
 
+export function toLocalDateInputValue(iso?: string): string {
+  const d = iso ? new Date(iso) : new Date();
+  if (Number.isNaN(d.getTime())) return '';
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function getTodayDateInputValue(): string {
+  return toLocalDateInputValue(new Date().toISOString());
+}
+
+export function resolveOperationTimestamp(
+  dateStr?: string,
+  existingIso?: string
+): { iso: string; dateKey: string; isChangedOrCustom: boolean; error?: string } {
+  const todayKey = getTodayDateInputValue();
+  const existingKey = existingIso ? toLocalDateInputValue(existingIso) : todayKey;
+  const clean = (dateStr || '').trim();
+
+  if (!clean) {
+    return {
+      iso: existingIso || new Date().toISOString(),
+      dateKey: existingKey,
+      isChangedOrCustom: false,
+    };
+  }
+
+  const match = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) {
+    return {
+      iso: existingIso || new Date().toISOString(),
+      dateKey: existingKey,
+      isChangedOrCustom: false,
+      error: 'صيغة تاريخ العملية غير صالحة (المطلوب: YYYY-MM-DD).',
+    };
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const check = new Date(year, month - 1, day, 12, 0, 0, 0);
+  if (
+    Number.isNaN(check.getTime()) ||
+    check.getFullYear() !== year ||
+    check.getMonth() !== month - 1 ||
+    check.getDate() !== day
+  ) {
+    return {
+      iso: existingIso || new Date().toISOString(),
+      dateKey: existingKey,
+      isChangedOrCustom: false,
+      error: 'تاريخ العملية المدخل غير صحيح.',
+    };
+  }
+
+  if (existingIso) {
+    if (clean === existingKey) {
+      return { iso: existingIso, dateKey: existingKey, isChangedOrCustom: false };
+    }
+    const prev = new Date(existingIso);
+    const merged = new Date(
+      year,
+      month - 1,
+      day,
+      Number.isNaN(prev.getTime()) ? 12 : prev.getHours(),
+      Number.isNaN(prev.getTime()) ? 0 : prev.getMinutes(),
+      Number.isNaN(prev.getTime()) ? 0 : prev.getSeconds(),
+      0
+    );
+    return { iso: merged.toISOString(), dateKey: clean, isChangedOrCustom: true };
+  }
+
+  if (clean === todayKey) {
+    return { iso: new Date().toISOString(), dateKey: todayKey, isChangedOrCustom: false };
+  }
+
+  return { iso: check.toISOString(), dateKey: clean, isChangedOrCustom: true };
+}
+
+function sortMovementsDesc(movements: StageMovement[]): StageMovement[] {
+  return [...movements].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+}
+
 export function getDaysUntil(dateStr: string): number {
   const target = new Date(dateStr).getTime();
   const now = new Date().setHours(0, 0, 0, 0);
@@ -699,6 +786,7 @@ export interface AddReceivingInput {
   shift: 'صباحية' | 'مسائية' | 'ليلية';
   productionDate: string;
   expiryDate: string;
+  operationDate?: string;
   notes?: string;
 }
 
@@ -710,6 +798,7 @@ export interface AddManufacturingInput {
   location?: string;
   lineName: string;
   shift: 'صباحية' | 'مسائية' | 'ليلية';
+  operationDate?: string;
   notes?: string;
 }
 
@@ -722,6 +811,7 @@ export interface AddPackagingInput {
   location?: string;
   lineName: string;
   shift: 'صباحية' | 'مسائية' | 'ليلية';
+  operationDate?: string;
   notes?: string;
 }
 
@@ -734,6 +824,7 @@ export interface UpdateMovementInput {
   lineName?: string;
   shift?: 'صباحية' | 'مسائية' | 'ليلية';
   referenceNo?: string;
+  operationDate?: string;
   notes?: string;
 }
 
@@ -764,6 +855,14 @@ export function recordReceiving(
     if (!Number.isFinite(input.maxCapacityQty) || input.maxCapacityQty <= 0) {
       return { nextState: state, error: 'الحد الأقصى للباتش يجب أن يكون أكبر من صفر.' };
     }
+  }
+
+  const opDate = resolveOperationTimestamp(input.operationDate);
+  if (opDate.error) {
+    return { nextState: state, error: opDate.error };
+  }
+  if (opDate.isChangedOrCustom && !hasPermission(actor, state.rolePermissions, 'edit_operation_date')) {
+    return { nextState: state, error: 'ليس لديك صلاحية تحديد تاريخ مخصص للعملية (غير تاريخ اليوم).' };
   }
 
   const existing = state.batches.find((b) => b.batchCode.toUpperCase() === cleanCode);
@@ -847,20 +946,20 @@ export function recordReceiving(
     performedById: actor.id,
     performedByName: actor.name,
     performedByRole: actor.role,
-    createdAt: now,
+    createdAt: opDate.iso,
   };
 
   const nextState: AppDatabaseState = {
     ...state,
     batches: updatedBatches,
-    movements: [movement, ...state.movements],
+    movements: sortMovementsDesc([movement, ...state.movements]),
     auditLogs: appendAudit(
       state,
       actor,
       existing ? 'إضافة كمية مستلمة لباتش قائم' : 'تسجيل استلام باتش جديد',
       'batch',
       cleanCode,
-      `استلام ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${cleanGrade ? ` (${cleanGrade})` : ''} (${input.supplier || 'مورد معتمد'}) — الموقع: ${resolvedLocation}.`
+      `استلام ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${cleanGrade ? ` (${cleanGrade})` : ''} (${input.supplier || 'مورد معتمد'}) — الموقع: ${resolvedLocation}${opDate.isChangedOrCustom ? ` — تاريخ العملية: ${opDate.dateKey}` : ''}.`
     ),
   };
 
@@ -883,6 +982,14 @@ export function recordManufacturing(
   const item = state.items.find((i) => i.id === batch.itemId);
   if (!item) return { nextState: state, error: 'الصنف المرتبط غير موجود.' };
   if (input.quantity <= 0) return { nextState: state, error: 'يجب أن تكون الكمية المصنعة أكبر من صفر.' };
+
+  const opDate = resolveOperationTimestamp(input.operationDate);
+  if (opDate.error) {
+    return { nextState: state, error: opDate.error };
+  }
+  if (opDate.isChangedOrCustom && !hasPermission(actor, state.rolePermissions, 'edit_operation_date')) {
+    return { nextState: state, error: 'ليس لديك صلاحية تحديد تاريخ مخصص للعملية (غير تاريخ اليوم).' };
+  }
 
   const newManufactured = Number((batch.manufacturedQty + input.quantity).toFixed(2));
   const variance = Number((newManufactured - batch.receivedQty).toFixed(2));
@@ -929,7 +1036,7 @@ export function recordManufacturing(
     performedById: actor.id,
     performedByName: actor.name,
     performedByRole: actor.role,
-    createdAt: now,
+    createdAt: opDate.iso,
   };
 
   // Auto-flag excessive yield variance (> 5% loss or > 2% overage) for Supervisor oversight
@@ -957,7 +1064,7 @@ export function recordManufacturing(
   const nextState: AppDatabaseState = {
     ...state,
     batches: updatedBatches,
-    movements: [movement, ...state.movements],
+    movements: sortMovementsDesc([movement, ...state.movements]),
     issues: nextIssues,
     auditLogs: appendAudit(
       state,
@@ -965,7 +1072,7 @@ export function recordManufacturing(
       'تسجيل كمية مصنعة',
       'movement',
       batch.batchCode,
-      `تصنيع ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${tag} على ${input.lineName || 'خط التصنيع الرئيسي'} — الموقع: ${resolvedLocation}.`
+      `تصنيع ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${tag} على ${input.lineName || 'خط التصنيع الرئيسي'} — الموقع: ${resolvedLocation}${opDate.isChangedOrCustom ? ` — تاريخ العملية: ${opDate.dateKey}` : ''}.`
     ),
   };
 
@@ -1038,6 +1145,14 @@ export function recordPackaging(
   const woCode = input.workOrderCode.trim().toUpperCase();
   if (!woCode) return { nextState: state, error: 'يجب ربط عملية الصرف برقم أمر الشغل.' };
 
+  const opDate = resolveOperationTimestamp(input.operationDate);
+  if (opDate.error) {
+    return { nextState: state, error: opDate.error };
+  }
+  if (opDate.isChangedOrCustom && !hasPermission(actor, state.rolePermissions, 'edit_operation_date')) {
+    return { nextState: state, error: 'ليس لديك صلاحية تحديد تاريخ مخصص للعملية (غير تاريخ اليوم).' };
+  }
+
   const now = new Date().toISOString();
   const newPackaged = Number((batch.packagedQty + input.quantity).toFixed(2));
   const newRemaining = Number((batch.manufacturedQty - newPackaged).toFixed(2));
@@ -1104,21 +1219,21 @@ export function recordPackaging(
     performedById: actor.id,
     performedByName: actor.name,
     performedByRole: actor.role,
-    createdAt: now,
+    createdAt: opDate.iso,
   };
 
   const nextState: AppDatabaseState = {
     ...state,
     batches: updatedBatches,
     workOrders: updatedWorkOrders,
-    movements: [movement, ...state.movements],
+    movements: sortMovementsDesc([movement, ...state.movements]),
     auditLogs: appendAudit(
       state,
       actor,
       'صرف باتش وربط بأمر شغل',
       'movement',
       `${batch.batchCode} / ${woCode}`,
-      `صرف ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${pkgTag} لأمر الشغل ${woCode} — الموقع: ${resolvedLocation}. المتبقي: ${formatNumber(newRemaining)} ${item.unit}.`
+      `صرف ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${pkgTag} لأمر الشغل ${woCode} — الموقع: ${resolvedLocation}${opDate.isChangedOrCustom ? ` — تاريخ العملية: ${opDate.dateKey}` : ''}. المتبقي: ${formatNumber(newRemaining)} ${item.unit}.`
     ),
   };
 
@@ -1269,8 +1384,10 @@ export function updateStageMovement(
   movementId: string,
   input: UpdateMovementInput
 ): ServiceResult {
-  if (!hasPermission(actor, state.rolePermissions, 'edit_operations')) {
-    return { nextState: state, error: 'ليس لديك صلاحية تعديل العمليات المسجلة.' };
+  const canEditOps = hasPermission(actor, state.rolePermissions, 'edit_operations');
+  const canEditDate = hasPermission(actor, state.rolePermissions, 'edit_operation_date');
+  if (!canEditOps && !canEditDate) {
+    return { nextState: state, error: 'ليس لديك صلاحية تعديل العمليات أو تاريخها.' };
   }
   const oldMv = state.movements.find((m) => m.id === movementId);
   if (!oldMv) return { nextState: state, error: 'العملية المحددة غير موجودة.' };
@@ -1280,6 +1397,14 @@ export function updateStageMovement(
 
   const item = state.items.find((i) => i.id === batch.itemId);
   const unitLabel = item?.unit || oldMv.unit || '';
+
+  const opDate = resolveOperationTimestamp(input.operationDate, oldMv.createdAt);
+  if (opDate.error) {
+    return { nextState: state, error: opDate.error };
+  }
+  if (opDate.isChangedOrCustom && !canEditDate) {
+    return { nextState: state, error: 'ليس لديك صلاحية تعديل تاريخ العملية.' };
+  }
 
   const cleanQty = Number(Number(input.quantity).toFixed(2));
   if (!Number.isFinite(cleanQty) || cleanQty <= 0) {
@@ -1301,6 +1426,21 @@ export function updateStageMovement(
           .trim()
           .toUpperCase()
       : oldMv.workOrderCode;
+
+  const hasOperationalChanges =
+    cleanQty !== oldMv.quantity ||
+    (cleanNature || '') !== (oldMv.itemNature || '') ||
+    (cleanGrade || '') !== (oldMv.grade || '') ||
+    (cleanLocation || '') !== (oldMv.location || '') ||
+    (oldMv.stage === 'packaging' && (cleanWo || '') !== (oldMv.workOrderCode || '')) ||
+    (cleanLine || '') !== (oldMv.lineName || '') ||
+    (cleanShift || '') !== (oldMv.shift || '') ||
+    (cleanRef || '') !== (oldMv.referenceNo || '') ||
+    (cleanNotes || '') !== (oldMv.notes || '');
+
+  if (hasOperationalChanges && !canEditOps) {
+    return { nextState: state, error: 'ليس لديك صلاحية تعديل بيانات العملية؛ يمكنك تعديل التاريخ فقط.' };
+  }
 
   if (oldMv.stage === 'packaging' && !cleanWo) {
     return { nextState: state, error: 'يجب ربط عملية التعبئة برقم أمر الشغل.' };
@@ -1419,6 +1559,7 @@ export function updateStageMovement(
     shift: cleanShift,
     referenceNo: cleanRef,
     notes: cleanNotes,
+    createdAt: opDate.iso,
     varianceQty:
       oldMv.stage === 'manufacturing'
         ? Number((nextMfg - nextRec).toFixed(2))
@@ -1524,6 +1665,10 @@ export function updateStageMovement(
   if ((cleanShift || '') !== (oldMv.shift || '')) {
     changes.push(`الوردية: ${oldMv.shift || '—'} ← ${cleanShift || '—'}`);
   }
+  const oldDateKey = toLocalDateInputValue(oldMv.createdAt);
+  if (opDate.isChangedOrCustom) {
+    changes.push(`التاريخ: ${oldDateKey} ← ${opDate.dateKey}`);
+  }
   if ((cleanNotes || '') !== (oldMv.notes || '')) {
     changes.push('تعديل الملاحظات');
   }
@@ -1537,11 +1682,15 @@ export function updateStageMovement(
     nextState: {
       ...state,
       batches: state.batches.map((b) => (b.id === batch.id ? updatedBatch : b)),
-      movements: state.movements.map((m) => (m.id === oldMv.id ? updatedMovement : m)),
+      movements: sortMovementsDesc(
+        state.movements.map((m) => (m.id === oldMv.id ? updatedMovement : m))
+      ),
       workOrders: updatedWorkOrders,
       auditLogs: appendAudit(state, actor, 'تعديل عملية مسجلة', 'movement', batch.batchCode, details),
     },
-    message: `تم تعديل عملية الـ${stageAr} للباتش ${batch.batchCode} وإعادة حساب الأرصدة بنجاح.`,
+    message: hasOperationalChanges
+      ? `تم تعديل عملية الـ${stageAr} للباتش ${batch.batchCode} وإعادة حساب الأرصدة بنجاح.`
+      : `تم تحديث تاريخ عملية الـ${stageAr} للباتش ${batch.batchCode} بنجاح.`,
   };
 }
 

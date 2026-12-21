@@ -6,6 +6,7 @@ import {
   DEFAULT_ITEM_NATURE_SUGGESTIONS,
   formatDateTimeAr,
   formatNumber,
+  toLocalDateInputValue,
   type UpdateMovementInput,
 } from '../services/dataService';
 
@@ -19,6 +20,8 @@ interface EditMovementModalProps {
   locations: string[];
   grades: string[];
   itemNatures?: string[];
+  canEditFields?: boolean;
+  canEditDate?: boolean;
   onClose: () => void;
   onSave: (movementId: string, input: UpdateMovementInput) => ActionResult | Promise<ActionResult>;
 }
@@ -34,10 +37,13 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
   locations,
   grades,
   itemNatures = [],
+  canEditFields = true,
+  canEditDate = false,
   onClose,
   onSave,
 }) => {
   const [quantity, setQuantity] = useState('');
+  const [operationDate, setOperationDate] = useState('');
   const [itemNature, setItemNature] = useState('');
   const [grade, setGrade] = useState('');
   const [location, setLocation] = useState('');
@@ -52,6 +58,7 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
   useEffect(() => {
     if (!movement) return;
     setQuantity(String(movement.quantity));
+    setOperationDate(toLocalDateInputValue(movement.createdAt));
     setItemNature(movement.itemNature || '');
     setGrade(movement.grade || '');
     setLocation(movement.location || '');
@@ -81,19 +88,42 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
       setError('يجب ربط عملية التعبئة برقم أمر الشغل.');
       return;
     }
+    if (canEditDate && !operationDate.trim()) {
+      setError('يرجى إدخال تاريخ العملية.');
+      return;
+    }
     setError('');
     setSubmitting(true);
     try {
       const res = await onSave(movement.id, {
-        quantity: numQty,
-        itemNature: showNatureField ? itemNature.trim() : undefined,
-        grade: grade.trim(),
-        location: location.trim(),
-        workOrderCode: movement.stage === 'packaging' ? workOrderCode.trim().toUpperCase() : undefined,
-        lineName: movement.stage !== 'receiving' ? lineName.trim() : undefined,
-        shift,
-        referenceNo: movement.stage === 'receiving' ? referenceNo.trim() : undefined,
-        notes: notes.trim(),
+        quantity: canEditFields ? numQty : movement.quantity,
+        itemNature: canEditFields
+          ? showNatureField
+            ? itemNature.trim()
+            : undefined
+          : movement.itemNature,
+        grade: canEditFields ? grade.trim() : movement.grade,
+        location: canEditFields ? location.trim() : movement.location,
+        workOrderCode: canEditFields
+          ? movement.stage === 'packaging'
+            ? workOrderCode.trim().toUpperCase()
+            : undefined
+          : movement.stage === 'packaging'
+          ? movement.workOrderCode
+          : undefined,
+        lineName: canEditFields
+          ? movement.stage !== 'receiving'
+            ? lineName.trim()
+            : undefined
+          : movement.lineName,
+        shift: canEditFields ? shift : movement.shift,
+        referenceNo: canEditFields
+          ? movement.stage === 'receiving'
+            ? referenceNo.trim()
+            : undefined
+          : movement.referenceNo,
+        operationDate: canEditDate ? operationDate.trim() : undefined,
+        notes: canEditFields ? notes.trim() : movement.notes,
       });
       if (res.error) {
         setError(res.error);
@@ -118,12 +148,16 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
           <div className="min-w-0">
             <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
               <Pencil className="h-4 w-4 text-[#0F766E] dark:text-teal-400" />
-              <span>تعديل عملية {STAGE_LABEL_AR[movement.stage]}</span>
+              <span>
+                {canEditFields
+                  ? `تعديل عملية ${STAGE_LABEL_AR[movement.stage]}`
+                  : `تعديل تاريخ عملية ${STAGE_LABEL_AR[movement.stage]}`}
+              </span>
             </h3>
             <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
               الباتش <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">{movement.batchCode}</span>
               {' · '}
-              الكمية السابقة: <span className="font-mono font-semibold">{formatNumber(movement.quantity)} {movement.unit}</span>
+              الكمية: <span className="font-mono font-semibold">{formatNumber(movement.quantity)} {movement.unit}</span>
               {' · '}
               {formatDateTimeAr(movement.createdAt)}
             </p>
@@ -149,7 +183,32 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
             </div>
           )}
 
+          {!canEditFields && canEditDate && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] font-medium text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+              صلاحيتك الحالية تسمح بتعديل <strong>تاريخ العملية</strong> فقط؛ بقية البيانات للعرض.
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                تاريخ العملية
+              </label>
+              <input
+                type="date"
+                required={canEditDate}
+                disabled={!canEditDate}
+                value={operationDate}
+                onChange={(e) => setOperationDate(e.target.value)}
+                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
+              />
+              {!canEditDate && (
+                <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                  تعديل التاريخ يتطلب صلاحية «تحديد وتعديل تاريخ العمليات».
+                </p>
+              )}
+            </div>
+
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-200">
                 الكمية ({movement.unit || 'وحدة'}) *
@@ -159,9 +218,10 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
                 step="any"
                 min="0.01"
                 required
+                disabled={!canEditFields}
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
-                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
               />
             </div>
 
@@ -173,10 +233,11 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
                 <input
                   type="text"
                   list="edit-movement-natures-list"
+                  disabled={!canEditFields}
                   value={itemNature}
                   onChange={(e) => setItemNature(e.target.value)}
                   placeholder="مثال: حب / شرائح / مكعبات / بيوريه"
-                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
                 />
                 <datalist id="edit-movement-natures-list">
                   {natureOptions.map((n) => (
@@ -193,10 +254,11 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
               <input
                 type="text"
                 list="edit-movement-grades-list"
+                disabled={!canEditFields}
                 value={grade}
                 onChange={(e) => setGrade(e.target.value)}
                 placeholder="مثال: درجة أولى / درجة ثانية"
-                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
               />
               <datalist id="edit-movement-grades-list">
                 {gradeOptions.map((g) => (
@@ -212,10 +274,11 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
               <input
                 type="text"
                 list="edit-movement-locations-list"
+                disabled={!canEditFields}
                 value={location}
                 onChange={(e) => setLocation(e.target.value)}
                 placeholder="مثال: عنبر 1 / ثلاجة A"
-                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
               />
               <datalist id="edit-movement-locations-list">
                 {locations.map((loc) => (
@@ -229,9 +292,10 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
                 الوردية
               </label>
               <select
+                disabled={!canEditFields}
                 value={shift}
                 onChange={(e) => setShift(e.target.value as 'صباحية' | 'مسائية' | 'ليلية')}
-                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
               >
                 <option value="صباحية">صباحية</option>
                 <option value="مسائية">مسائية</option>
@@ -247,9 +311,10 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
                 <input
                   type="text"
                   required
+                  disabled={!canEditFields}
                   value={workOrderCode}
                   onChange={(e) => setWorkOrderCode(e.target.value)}
-                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm uppercase text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm uppercase text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
                 />
               </div>
             )}
@@ -261,9 +326,10 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
                 </label>
                 <input
                   type="text"
+                  disabled={!canEditFields}
                   value={lineName}
                   onChange={(e) => setLineName(e.target.value)}
-                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
                 />
               </div>
             )}
@@ -275,9 +341,10 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
                 </label>
                 <input
                   type="text"
+                  disabled={!canEditFields}
                   value={referenceNo}
                   onChange={(e) => setReferenceNo(e.target.value)}
-                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
                 />
               </div>
             )}
@@ -289,10 +356,11 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
             </label>
             <textarea
               rows={2}
+              disabled={!canEditFields}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="اذكر سبب التعديل أو أي ملاحظة فنية..."
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
             />
           </div>
 
@@ -311,7 +379,13 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 text-xs font-semibold text-white hover:bg-[#115E59] disabled:opacity-60"
             >
               <Check className="h-4 w-4" />
-              <span>{submitting ? 'جاري الحفظ...' : 'حفظ التعديل وإعادة الحساب'}</span>
+              <span>
+                {submitting
+                  ? 'جاري الحفظ...'
+                  : canEditFields
+                  ? 'حفظ التعديل وإعادة الحساب'
+                  : 'حفظ تاريخ العملية'}
+              </span>
             </button>
           </div>
         </form>
