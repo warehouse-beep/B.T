@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Lock, MapPin, Printer, ShieldAlert } from 'lucide-react';
-import type { AppDatabaseState, AppUser } from '../types/domain';
+import { Download, Lock, MapPin, Pencil, Printer, ShieldAlert } from 'lucide-react';
+import type { AppDatabaseState, AppUser, StageMovement } from '../types/domain';
 import {
   DEFAULT_ROUTING,
   exportCsvWithBom,
@@ -13,17 +13,23 @@ import {
   getBatchWaitingDays,
   getLocationAnalytics,
   getMovementLocation,
+  getUniqueGrades,
   getUniqueLocations,
   getUniqueRoutings,
   hasPermission,
+  type UpdateMovementInput,
 } from '../services/dataService';
 import { ROLE_META } from '../data/seed';
+import { EditMovementModal } from './EditMovementModal';
 import { RoutingTag } from './RoutingTag';
+
+type ActionResult = { error?: string; message?: string };
 
 interface ReportsViewProps {
   mode: 'reports' | 'audit';
   state: AppDatabaseState;
   currentUser: AppUser;
+  onEditMovement?: (movementId: string, input: UpdateMovementInput) => ActionResult | Promise<ActionResult>;
 }
 
 type ReportTab = 'consolidated' | 'locations' | 'receiving' | 'manufacturing' | 'packaging' | 'routing';
@@ -41,13 +47,16 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
   mode,
   state,
   currentUser,
+  onEditMovement,
 }) => {
   const canExport = hasPermission(currentUser, state.rolePermissions, 'export_data');
   const canAudit = hasPermission(currentUser, state.rolePermissions, 'view_audit_log');
   const canViewFinance = hasPermission(currentUser, state.rolePermissions, 'view_financial_impact');
+  const canEditOperations = hasPermission(currentUser, state.rolePermissions, 'edit_operations');
 
   const [activeTab, setActiveTab] = useState<ReportTab>('consolidated');
   const [locationFilter, setLocationFilter] = useState<string>('all');
+  const [editingMovement, setEditingMovement] = useState<StageMovement | null>(null);
 
   const batchById = useMemo(() => new Map(state.batches.map((b) => [b.id, b])), [state.batches]);
   const itemById = useMemo(() => new Map(state.items.map((i) => [i.id, i])), [state.items]);
@@ -55,6 +64,11 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
   const uniqueLocations = useMemo(
     () => getUniqueLocations(state.batches, state.movements),
     [state.batches, state.movements]
+  );
+
+  const uniqueGrades = useMemo(
+    () => getUniqueGrades(state.movements),
+    [state.movements]
   );
 
   const locationBatches = useMemo(() => {
@@ -161,6 +175,18 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
     [state.movements, batchById, locationFilter]
   );
+
+  const mfgGradeBreakdown = useMemo(() => {
+    const map = new Map<string, { grade: string; count: number; totalQty: number }>();
+    for (const m of manufacturingMovements) {
+      const key = m.grade?.trim() || 'بدون درجة محددة';
+      const cur = map.get(key) || { grade: key, count: 0, totalQty: 0 };
+      cur.count += 1;
+      cur.totalQty = Number((cur.totalQty + m.quantity).toFixed(2));
+      map.set(key, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.totalQty - a.totalQty);
+  }, [manufacturingMovements]);
 
   const riskBatches = useMemo(() => {
     return locationBatches
@@ -326,7 +352,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     if (activeTab === 'receiving') {
       exportCsvWithBom(
         'tracking-receiving-stage-report.csv',
-        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'المورد', 'الموقع', 'رقم المرجع', 'الصلاحية', 'الكمية', 'الوحدة', 'المسؤول'],
+        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'الدرجة', 'المورد', 'الموقع', 'رقم المرجع', 'الصلاحية', 'الكمية', 'الوحدة', 'المسؤول'],
         receivingMovements.map((m) => {
           const b = batchById.get(m.batchId);
           const it = itemById.get(m.itemId);
@@ -335,6 +361,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
             m.batchCode,
             b ? getBatchRouting(b) : '—',
             it?.name || '—',
+            m.grade || '—',
             b?.supplier || '—',
             getMovementLocation(m, batchById),
             m.referenceNo || '—',
@@ -351,7 +378,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     if (activeTab === 'manufacturing') {
       exportCsvWithBom(
         'tracking-manufacturing-stage-report.csv',
-        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'الموقع', 'خط الإنتاج', 'الوردية', 'الكمية المصنّعة', 'الوحدة', 'الكفاءة %', 'المسؤول'],
+        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'الدرجة', 'الموقع', 'خط الإنتاج', 'الوردية', 'الكمية المصنّعة', 'الوحدة', 'الكفاءة %', 'المسؤول'],
         manufacturingMovements.map((m) => {
           const b = batchById.get(m.batchId);
           const it = itemById.get(m.itemId);
@@ -361,6 +388,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
             m.batchCode,
             b ? getBatchRouting(b) : '—',
             it?.name || '—',
+            m.grade || '—',
             getMovementLocation(m, batchById),
             m.lineName || '—',
             m.shift || '—',
@@ -377,7 +405,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     if (activeTab === 'packaging') {
       exportCsvWithBom(
         'tracking-packaging-stage-report.csv',
-        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'الموقع', 'أمر الشغل', 'الخط', 'الوردية', 'الكمية المنصرفة', 'الوحدة', 'المسؤول'],
+        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'الدرجة', 'الموقع', 'أمر الشغل', 'الخط', 'الوردية', 'الكمية المنصرفة', 'الوحدة', 'المسؤول'],
         packagingMovements.map((m) => {
           const b = batchById.get(m.batchId);
           const it = itemById.get(m.itemId);
@@ -386,6 +414,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
             m.batchCode,
             b ? getBatchRouting(b) : '—',
             it?.name || '—',
+            m.grade || '—',
             getMovementLocation(m, batchById),
             m.workOrderCode || '—',
             m.lineName || '—',
@@ -720,12 +749,14 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                     <th className="px-4 py-3">الباتش</th>
                     <th className="px-4 py-3">التوجيه</th>
                     <th className="px-4 py-3">الصنف</th>
+                    <th className="px-4 py-3">الدرجة</th>
                     <th className="px-4 py-3">المورد</th>
                     <th className="px-4 py-3">الموقع</th>
                     <th className="px-4 py-3">رقم المرجع</th>
                     <th className="px-4 py-3">الصلاحية</th>
                     <th className="px-4 py-3 text-left">الكمية</th>
                     <th className="px-4 py-3">المسؤول</th>
+                    {canEditOperations && onEditMovement && <th className="no-print px-3 py-3 text-center">تعديل</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -738,6 +769,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                         <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-white">{m.batchCode}</td>
                         <td className="px-4 py-3">{b ? <RoutingTag routing={b.routing} /> : '—'}</td>
                         <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
+                        <td className="px-4 py-3 text-slate-700 dark:text-slate-200">{m.grade || '—'}</td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{b?.supplier || '—'}</td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
                         <td className="px-4 py-3 font-mono text-slate-500">{m.referenceNo || '—'}</td>
@@ -746,6 +778,18 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                           {formatNumber(m.quantity)} {m.unit}
                         </td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.performedByName}</td>
+                        {canEditOperations && onEditMovement && (
+                          <td className="no-print px-3 py-3 text-center">
+                            <button
+                              type="button"
+                              onClick={() => setEditingMovement(m)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:text-slate-300"
+                            >
+                              <Pencil className="h-3 w-3" />
+                              <span>تعديل</span>
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -758,60 +802,98 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
 
       {/* TAB 3: MANUFACTURING STAGE REPORT */}
       {activeTab === 'manufacturing' && (
-        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              تقرير مرحلة التصنيع المفصّل ({manufacturingMovements.length})
-            </h2>
-          </div>
-          {manufacturingMovements.length === 0 ? (
-            <p className="p-12 text-center text-sm text-slate-500">لا توجد حركات تصنيع مسجلة حتى الآن.</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-right text-xs">
-                <thead className="border-b border-slate-200 bg-slate-50/70 font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
-                  <tr>
-                    <th className="px-4 py-3">الوقت</th>
-                    <th className="px-4 py-3">الباتش</th>
-                    <th className="px-4 py-3">التوجيه</th>
-                    <th className="px-4 py-3">الصنف</th>
-                    <th className="px-4 py-3">الموقع</th>
-                    <th className="px-4 py-3">خط الإنتاج</th>
-                    <th className="px-4 py-3">الوردية</th>
-                    <th className="px-4 py-3 text-left">الكمية المصنّعة</th>
-                    <th className="px-4 py-3 text-left">نسبة الكفاءة</th>
-                    <th className="px-4 py-3">المسؤول</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {manufacturingMovements.map((m) => {
-                    const b = batchById.get(m.batchId);
-                    const it = itemById.get(m.itemId);
-                    const yieldPct = b && b.receivedQty > 0 ? ((b.manufacturedQty / b.receivedQty) * 100).toFixed(1) : null;
-                    return (
-                      <tr key={m.id}>
-                        <td className="px-4 py-3 tabular-nums text-slate-500">{formatDateTimeAr(m.createdAt)}</td>
-                        <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-white">{m.batchCode}</td>
-                        <td className="px-4 py-3">{b ? <RoutingTag routing={b.routing} /> : '—'}</td>
-                        <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
-                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
-                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.lineName || '—'}</td>
-                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.shift || '—'}</td>
-                        <td className="px-4 py-3 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
-                          {formatNumber(m.quantity)} {m.unit}
-                        </td>
-                        <td className="px-4 py-3 text-left font-mono font-semibold tabular-nums">
-                          {yieldPct ? `${yieldPct}%` : '—'}
-                        </td>
-                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.performedByName}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+        <div className="space-y-5">
+          {mfgGradeBreakdown.some((g) => g.grade !== 'بدون درجة محددة') && (
+            <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+              <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                ملخص مخرجات التصنيع حسب الدرجة
+              </h3>
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {mfgGradeBreakdown.map((g) => (
+                  <div
+                    key={g.grade}
+                    className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5 dark:border-slate-800 dark:bg-slate-800/40"
+                  >
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">{g.grade}</div>
+                    <div className="mt-1 font-mono text-base font-bold tabular-nums text-[#0F766E] dark:text-teal-400">
+                      {formatNumber(g.totalQty)}
+                    </div>
+                    <div className="text-[11px] text-slate-500">{g.count} عملية</div>
+                  </div>
+                ))}
+              </div>
+            </section>
           )}
-        </section>
+          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                تقرير مرحلة التصنيع المفصّل ({manufacturingMovements.length})
+              </h2>
+            </div>
+            {manufacturingMovements.length === 0 ? (
+              <p className="p-12 text-center text-sm text-slate-500">لا توجد حركات تصنيع مسجلة حتى الآن.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50/70 font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
+                    <tr>
+                      <th className="px-4 py-3">الوقت</th>
+                      <th className="px-4 py-3">الباتش</th>
+                      <th className="px-4 py-3">التوجيه</th>
+                      <th className="px-4 py-3">الصنف</th>
+                      <th className="px-4 py-3">الدرجة</th>
+                      <th className="px-4 py-3">الموقع</th>
+                      <th className="px-4 py-3">خط الإنتاج</th>
+                      <th className="px-4 py-3">الوردية</th>
+                      <th className="px-4 py-3 text-left">الكمية المصنّعة</th>
+                      <th className="px-4 py-3 text-left">نسبة الكفاءة</th>
+                      <th className="px-4 py-3">المسؤول</th>
+                      {canEditOperations && onEditMovement && <th className="no-print px-3 py-3 text-center">تعديل</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {manufacturingMovements.map((m) => {
+                      const b = batchById.get(m.batchId);
+                      const it = itemById.get(m.itemId);
+                      const yieldPct = b && b.receivedQty > 0 ? ((b.manufacturedQty / b.receivedQty) * 100).toFixed(1) : null;
+                      return (
+                        <tr key={m.id}>
+                          <td className="px-4 py-3 tabular-nums text-slate-500">{formatDateTimeAr(m.createdAt)}</td>
+                          <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-white">{m.batchCode}</td>
+                          <td className="px-4 py-3">{b ? <RoutingTag routing={b.routing} /> : '—'}</td>
+                          <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
+                          <td className="px-4 py-3 font-semibold text-[#0F766E] dark:text-teal-300">{m.grade || '—'}</td>
+                          <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
+                          <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.lineName || '—'}</td>
+                          <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.shift || '—'}</td>
+                          <td className="px-4 py-3 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
+                            {formatNumber(m.quantity)} {m.unit}
+                          </td>
+                          <td className="px-4 py-3 text-left font-mono font-semibold tabular-nums">
+                            {yieldPct ? `${yieldPct}%` : '—'}
+                          </td>
+                          <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.performedByName}</td>
+                          {canEditOperations && onEditMovement && (
+                            <td className="no-print px-3 py-3 text-center">
+                              <button
+                                type="button"
+                                onClick={() => setEditingMovement(m)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:text-slate-300"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                <span>تعديل</span>
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
       )}
 
       {/* TAB 4: PACKAGING STAGE REPORT */}
@@ -833,12 +915,14 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                     <th className="px-4 py-3">الباتش</th>
                     <th className="px-4 py-3">التوجيه</th>
                     <th className="px-4 py-3">الصنف</th>
+                    <th className="px-4 py-3">الدرجة</th>
                     <th className="px-4 py-3">الموقع</th>
                     <th className="px-4 py-3">أمر الشغل</th>
                     <th className="px-4 py-3">الخط</th>
                     <th className="px-4 py-3">الوردية</th>
                     <th className="px-4 py-3 text-left">الكمية المنصرفة</th>
                     <th className="px-4 py-3">المسؤول</th>
+                    {canEditOperations && onEditMovement && <th className="no-print px-3 py-3 text-center">تعديل</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -851,6 +935,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                         <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-white">{m.batchCode}</td>
                         <td className="px-4 py-3">{b ? <RoutingTag routing={b.routing} /> : '—'}</td>
                         <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
+                        <td className="px-4 py-3 text-slate-700 dark:text-slate-200">{m.grade || '—'}</td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
                         <td className="px-4 py-3 font-mono font-semibold text-[#0F766E] dark:text-teal-400">
                           {m.workOrderCode || '—'}
@@ -861,6 +946,18 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                           {formatNumber(m.quantity)} {m.unit}
                         </td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.performedByName}</td>
+                        {canEditOperations && onEditMovement && (
+                          <td className="no-print px-3 py-3 text-center">
+                            <button
+                              type="button"
+                              onClick={() => setEditingMovement(m)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:text-slate-300"
+                            >
+                              <Pencil className="h-3 w-3" />
+                              <span>تعديل</span>
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -986,6 +1083,16 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
         <div className="border-t border-slate-400 pt-2">توقيع الجودة</div>
         <div className="border-t border-slate-400 pt-2">اعتماد المشرف العام</div>
       </div>
+
+      {canEditOperations && onEditMovement && (
+        <EditMovementModal
+          movement={editingMovement}
+          locations={uniqueLocations}
+          grades={uniqueGrades}
+          onClose={() => setEditingMovement(null)}
+          onSave={onEditMovement}
+        />
+      )}
     </div>
   );
 };

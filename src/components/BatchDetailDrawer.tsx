@@ -6,6 +6,7 @@ import {
   Factory,
   GitBranch,
   Package,
+  Pencil,
   Printer,
   Scissors,
   ShieldAlert,
@@ -26,14 +27,19 @@ import {
   formatDateTimeAr,
   formatNumber,
   getBatchFreeQty,
+  getBatchGradeBalances,
   getBatchRouting,
   getDaysUntil,
+  getUniqueGrades,
+  getUniqueLocations,
   getUniqueRoutings,
   type BatchQualitySpecsUpdate,
+  type UpdateMovementInput,
 } from '../services/dataService';
 import { ROLE_META } from '../data/seed';
 import { BatchBarcodeSvg } from './BatchBarcodeSvg';
 import { BatchQrCode } from './BatchQrCode';
+import { EditMovementModal } from './EditMovementModal';
 import { RoutingTag } from './RoutingTag';
 import { buildBatchQrPayload } from '../utils/scanParser';
 
@@ -63,6 +69,7 @@ interface BatchDetailDrawerProps {
   canHold: boolean;
   canRoute: boolean;
   canEditMaxLimit?: boolean;
+  canEditOperations?: boolean;
   canGenealogy?: boolean;
   canAllocate?: boolean;
   canViewFinance?: boolean;
@@ -78,6 +85,7 @@ interface BatchDetailDrawerProps {
   onOpenItem: (itemId: string) => void;
   onSplitBatch?: (batchId: string, splitQty: number, suffix: string, routing: string, reason: string) => ActionResult | Promise<ActionResult>;
   onAllocateBatch?: (batchId: string, qty: number, workOrderCode: string) => ActionResult | Promise<ActionResult>;
+  onEditMovement?: (movementId: string, input: UpdateMovementInput) => ActionResult | Promise<ActionResult>;
   onOpenTraceability?: (batchId: string) => void;
   onSelectBatch?: (batchId: string) => void;
 }
@@ -90,6 +98,7 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
   canHold,
   canRoute,
   canEditMaxLimit = false,
+  canEditOperations = false,
   canGenealogy = false,
   canAllocate = false,
   canViewFinance = false,
@@ -99,6 +108,7 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
   onOpenItem,
   onSplitBatch,
   onAllocateBatch,
+  onEditMovement,
   onOpenTraceability,
   onSelectBatch,
 }) => {
@@ -109,6 +119,7 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
   const [routingNoteDraft, setRoutingNoteDraft] = useState('');
   const [brixDraft, setBrixDraft] = useState('');
   const [maxCapDraft, setMaxCapDraft] = useState('');
+  const [editingMovement, setEditingMovement] = useState<StageMovement | null>(null);
 
   // Allocation & Split inline forms
   const [showAllocForm, setShowAllocForm] = useState(false);
@@ -125,6 +136,9 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
 
   const currentRouting = getBatchRouting(batch);
   const routingSuggestions = Array.from(new Set(['EU', 'FDA', 'DROP', DEFAULT_ROUTING, ...getUniqueRoutings(allBatches)]));
+  const gradeBalances = getBatchGradeBalances(movements, batch.id);
+  const uniqueLocations = getUniqueLocations(allBatches, movements);
+  const uniqueGrades = getUniqueGrades(movements);
 
   const batchMovements = movements
     .filter((m) => m.batchId === batch.id)
@@ -367,6 +381,46 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
               </div>
             </div>
           </div>
+
+          {gradeBalances.length > 0 && (
+            <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
+              <div className="border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-200">
+                أرصدة الدرجات داخل الباتش
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="border-b border-slate-100 text-[11px] font-medium text-slate-500 dark:border-slate-800">
+                    <tr>
+                      <th className="px-3.5 py-2">الدرجة</th>
+                      <th className="px-3 py-2 text-left">المستلم</th>
+                      <th className="px-3 py-2 text-left">المصنّع</th>
+                      <th className="px-3 py-2 text-left">المعبأ</th>
+                      <th className="px-3.5 py-2 text-left">المتاح</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {gradeBalances.map((g) => (
+                      <tr key={g.grade}>
+                        <td className="px-3.5 py-2 font-semibold text-slate-900 dark:text-white">{g.grade}</td>
+                        <td className="px-3 py-2 text-left font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          {formatNumber(g.receivedQty)}
+                        </td>
+                        <td className="px-3 py-2 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
+                          {formatNumber(g.manufacturedQty)}
+                        </td>
+                        <td className="px-3 py-2 text-left font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          {formatNumber(g.packagedQty)}
+                        </td>
+                        <td className="px-3.5 py-2 text-left font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                          {formatNumber(g.availableToPackageQty)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {canViewFinance && estRemainingValue > 0 && (
             <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-800/40">
@@ -863,17 +917,36 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                            {stageLabel}
+                          <span className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-white">
+                            <span>{stageLabel}</span>
+                            {mv.grade && (
+                              <span className="rounded bg-teal-50 px-1.5 py-0.5 text-[11px] font-semibold text-[#0F766E] dark:bg-teal-950/60 dark:text-teal-300">
+                                {mv.grade}
+                              </span>
+                            )}
                             {mv.workOrderCode && (
-                              <span className="mr-2 font-mono text-xs font-medium text-[#0F766E] dark:text-teal-400">
+                              <span className="font-mono text-xs font-medium text-[#0F766E] dark:text-teal-400">
                                 / {mv.workOrderCode}
                               </span>
                             )}
                           </span>
-                          <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-white">
-                            {formatNumber(mv.quantity)} {mv.unit}
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-white">
+                              {formatNumber(mv.quantity)} {mv.unit}
+                            </span>
+                            {canEditOperations && onEditMovement && (
+                              <button
+                                type="button"
+                                onClick={() => setEditingMovement(mv)}
+                                title="تعديل العملية"
+                                aria-label="تعديل العملية"
+                                className="no-print inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                <span>تعديل</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
                           <span>{mv.performedByName}</span>
@@ -925,6 +998,22 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
           <span className="tabular-nums">آخر تحديث: {formatDateTimeAr(batch.updatedAt)}</span>
         </div>
       </div>
+
+      {canEditOperations && onEditMovement && (
+        <EditMovementModal
+          movement={editingMovement}
+          locations={uniqueLocations}
+          grades={uniqueGrades}
+          onClose={() => setEditingMovement(null)}
+          onSave={async (movementId, input) => {
+            const res = await onEditMovement(movementId, input);
+            if (res.message && !res.error) {
+              setActionFeedback({ type: 'ok', text: res.message });
+            }
+            return res;
+          }}
+        />
+      )}
     </div>
   );
 };

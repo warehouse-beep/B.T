@@ -6,23 +6,29 @@ import {
   Factory,
   MapPin,
   Package,
+  Pencil,
   Plus,
   ScanLine,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
-import type { AppDatabaseState, AppUser, ItemCatalog } from '../types/domain';
+import type { AppDatabaseState, AppUser, ItemCatalog, StageMovement } from '../types/domain';
 import {
   formatDateTimeAr,
   formatNumber,
   generateNextItemSku,
+  getBatchGradeBalances,
   getBatchRouting,
+  getUniqueGrades,
   getUniqueLocations,
   hasPermission,
   type AddManufacturingInput,
   type AddPackagingInput,
   type AddReceivingInput,
+  type UpdateMovementInput,
 } from '../services/dataService';
 import { CameraScannerModal } from './CameraScannerModal';
+import { EditMovementModal } from './EditMovementModal';
 import { RoutingTag } from './RoutingTag';
 import { SearchableItemSelect } from './SearchableItemSelect';
 import { parseScanCode } from '../utils/scanParser';
@@ -38,6 +44,7 @@ interface StageFormProps {
   onPackagingSubmit: (input: AddPackagingInput) => ActionResult | Promise<ActionResult>;
   onCreateItem: (item: Omit<ItemCatalog, 'id' | 'createdAt'>) => ActionResult | Promise<ActionResult>;
   onOpenBatch: (batchId: string) => void;
+  onEditMovement?: (movementId: string, input: UpdateMovementInput) => ActionResult | Promise<ActionResult>;
 }
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -56,6 +63,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   onPackagingSubmit,
   onCreateItem,
   onOpenBatch,
+  onEditMovement,
 }) => {
   const perm =
     stage === 'receiving'
@@ -66,11 +74,13 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const allowed = hasPermission(currentUser, state.rolePermissions, perm);
   const canCreateItem = hasPermission(currentUser, state.rolePermissions, 'create_item');
   const canEditMaxLimit = hasPermission(currentUser, state.rolePermissions, 'manage_batch_max_limit');
+  const canEditOperations = hasPermission(currentUser, state.rolePermissions, 'edit_operations');
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [showNewItem, setShowNewItem] = useState(false);
   const [scannerTarget, setScannerTarget] = useState<null | 'batch' | 'work_order'>(null);
+  const [editingMovement, setEditingMovement] = useState<StageMovement | null>(null);
 
   const recQtyRef = useRef<HTMLInputElement | null>(null);
   const mfgQtyRef = useRef<HTMLInputElement | null>(null);
@@ -88,6 +98,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const [recItemId, setRecItemId] = useState(state.items[0]?.id || '');
   const [recBatchCode, setRecBatchCode] = useState('');
   const [recQty, setRecQty] = useState('');
+  const [recGrade, setRecGrade] = useState('');
   const [recMaxCapacity, setRecMaxCapacity] = useState('');
   const [recSupplier, setRecSupplier] = useState('');
   const [recLocation, setRecLocation] = useState('');
@@ -97,13 +108,15 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const [recExpiryDate, setRecExpiryDate] = useState(nextYear());
   const [recNotes, setRecNotes] = useState('');
 
-  // Manufacturing state
+  // Manufacturing state (supports splitting output across multiple grades in one run)
   const mfgEligible = useMemo(
     () => state.batches.filter((b) => b.status !== 'completed'),
     [state.batches]
   );
   const [mfgBatchId, setMfgBatchId] = useState(mfgEligible[0]?.id || '');
-  const [mfgQty, setMfgQty] = useState('');
+  const [mfgOutputs, setMfgOutputs] = useState<Array<{ id: string; grade: string; quantity: string }>>([
+    { id: 'out-1', grade: 'درجة أولى', quantity: '' },
+  ]);
   const [mfgLocation, setMfgLocation] = useState('');
   const [mfgLine, setMfgLine] = useState('');
   const [mfgShift, setMfgShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('صباحية');
@@ -117,6 +130,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const [pkgBatchId, setPkgBatchId] = useState(pkgEligible[0]?.id || '');
   const [pkgWoCode, setPkgWoCode] = useState(state.workOrders.find((w) => w.status !== 'completed')?.orderCode || '');
   const [pkgQty, setPkgQty] = useState('');
+  const [pkgGrade, setPkgGrade] = useState('');
   const [pkgLocation, setPkgLocation] = useState('');
   const [pkgLine, setPkgLine] = useState('خط التعبئة الآلي 1');
   const [pkgShift, setPkgShift] = useState<'صباحية' | 'مسائية' | 'ليلية'>('مسائية');
@@ -125,6 +139,11 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const uniqueLocations = useMemo(
     () => getUniqueLocations(state.batches, state.movements),
     [state.batches, state.movements]
+  );
+
+  const uniqueGrades = useMemo(
+    () => getUniqueGrades(state.movements),
+    [state.movements]
   );
 
   const effectiveRecItemId = state.items.some((i) => i.id === recItemId)
@@ -139,12 +158,40 @@ export const StageFormsView: React.FC<StageFormProps> = ({
 
   const selectedMfgBatch = state.batches.find((b) => b.id === effectiveMfgBatchId);
   const selectedMfgItem = state.items.find((i) => i.id === selectedMfgBatch?.itemId);
+  const mfgGradeBalances = useMemo(
+    () => (selectedMfgBatch ? getBatchGradeBalances(state.movements, selectedMfgBatch.id) : []),
+    [state.movements, selectedMfgBatch]
+  );
+  const mfgTotalOutput = useMemo(
+    () =>
+      Number(
+        mfgOutputs
+          .reduce((sum, row) => {
+            const v = Number(row.quantity);
+            return sum + (Number.isFinite(v) && v > 0 ? v : 0);
+          }, 0)
+          .toFixed(2)
+      ),
+    [mfgOutputs]
+  );
 
   const selectedPkgBatch = state.batches.find((b) => b.id === effectivePkgBatchId);
   const selectedPkgItem = state.items.find((i) => i.id === selectedPkgBatch?.itemId);
   const availablePkgQty = selectedPkgBatch
     ? Math.max(0, Number((selectedPkgBatch.manufacturedQty - selectedPkgBatch.packagedQty).toFixed(2)))
     : 0;
+  const pkgGradeBalances = useMemo(
+    () => (selectedPkgBatch ? getBatchGradeBalances(state.movements, selectedPkgBatch.id) : []),
+    [state.movements, selectedPkgBatch]
+  );
+  const hasPkgGradedMfg = pkgGradeBalances.some((g) => g.manufacturedQty > 0);
+  const selectedPkgGradeRow = pkgGrade.trim()
+    ? pkgGradeBalances.find((g) => g.grade === pkgGrade.trim())
+    : undefined;
+  const effectivePkgAvailable =
+    hasPkgGradedMfg && pkgGrade.trim()
+      ? selectedPkgGradeRow?.availableToPackageQty ?? 0
+      : availablePkgQty;
 
   const selectedRecItem = state.items.find((i) => i.id === effectiveRecItemId);
   const cleanRecBatchCode = recBatchCode.trim().toUpperCase();
@@ -206,6 +253,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
           canEditMaxLimit && parsedRecMax !== undefined && Number.isFinite(parsedRecMax) && parsedRecMax > 0
             ? parsedRecMax
             : undefined,
+        grade: recGrade.trim() || undefined,
         supplier: recSupplier,
         warehouseLocation: recLocation,
         referenceNo: recRef,
@@ -219,6 +267,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
       } else {
         setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
         setRecQty('');
+        setRecGrade('');
         setRecMaxCapacity('');
         setRecRef('');
         setRecNotes('');
@@ -232,23 +281,56 @@ export const StageFormsView: React.FC<StageFormProps> = ({
   const handleMfgSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    const validRows = mfgOutputs
+      .map((r) => ({ ...r, numQty: Number(r.quantity) }))
+      .filter((r) => Number.isFinite(r.numQty) && r.numQty > 0);
+    if (validRows.length === 0) {
+      setFeedback({ type: 'err', text: 'يرجى إدخال كمية مصنّعة واحدة على الأقل أكبر من صفر.' });
+      return;
+    }
+
     setSubmitting(true);
     setFeedback(null);
     try {
-      const res = await onManufacturingSubmit({
-        batchId: effectiveMfgBatchId,
-        quantity: Number(mfgQty),
-        location: mfgLocation.trim() || selectedMfgBatch?.warehouseLocation || 'الموقع الرئيسي',
-        lineName: mfgLine,
-        shift: mfgShift,
-        notes: mfgNotes,
-      });
-      if (res.error) {
-        setFeedback({ type: 'err', text: res.error });
-      } else {
-        setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
-        setMfgQty('');
+      const resolvedLocation = mfgLocation.trim() || selectedMfgBatch?.warehouseLocation || 'الموقع الرئيسي';
+      const savedSummaries: string[] = [];
+      let failedIdx = -1;
+
+      for (let i = 0; i < validRows.length; i += 1) {
+        const row = validRows[i];
+        const res = await onManufacturingSubmit({
+          batchId: effectiveMfgBatchId,
+          quantity: row.numQty,
+          grade: row.grade.trim() || undefined,
+          location: resolvedLocation,
+          lineName: mfgLine,
+          shift: mfgShift,
+          notes: mfgNotes,
+        });
+        if (res.error) {
+          setFeedback({ type: 'err', text: res.error });
+          failedIdx = i;
+          break;
+        }
+        savedSummaries.push(
+          `${formatNumber(row.numQty)} ${selectedMfgItem?.unit || ''}${row.grade.trim() ? ` (${row.grade.trim()})` : ''}`
+        );
+      }
+
+      if (failedIdx === -1) {
+        setFeedback({
+          type: 'ok',
+          text:
+            validRows.length === 1
+              ? `تم تسجيل تصنيع ${savedSummaries[0]} للباتش ${selectedMfgBatch?.batchCode || ''}.`
+              : `تم تسجيل ${validRows.length} درجات مصنّعة للباتش ${selectedMfgBatch?.batchCode || ''}: ${savedSummaries.join(' + ')}.`,
+        });
+        setMfgOutputs([{ id: `out-${Date.now()}`, grade: 'درجة أولى', quantity: '' }]);
         setMfgNotes('');
+      } else if (failedIdx > 0) {
+        setMfgOutputs(
+          validRows.slice(failedIdx).map((r) => ({ id: r.id, grade: r.grade, quantity: r.quantity }))
+        );
       }
     } finally {
       setSubmitting(false);
@@ -265,6 +347,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
         batchId: effectivePkgBatchId,
         workOrderCode: pkgWoCode,
         quantity: Number(pkgQty),
+        grade: pkgGrade.trim() || undefined,
         location: pkgLocation.trim() || selectedPkgBatch?.warehouseLocation || 'الموقع الرئيسي',
         lineName: pkgLine,
         shift: pkgShift,
@@ -275,6 +358,7 @@ export const StageFormsView: React.FC<StageFormProps> = ({
       } else {
         setFeedback({ type: 'ok', text: res.message || 'تم الحفظ بنجاح.' });
         setPkgQty('');
+        setPkgGrade('');
         setPkgNotes('');
       }
     } finally {
@@ -362,7 +446,11 @@ export const StageFormsView: React.FC<StageFormProps> = ({
         return;
       }
       setMfgBatchId(matched.id);
-      if (parsed.quantity) setMfgQty(String(parsed.quantity));
+      if (parsed.quantity) {
+        setMfgOutputs((prev) =>
+          prev.map((row, idx) => (idx === 0 ? { ...row, quantity: String(parsed.quantity) } : row))
+        );
+      }
       const it = state.items.find((i) => i.id === matched.itemId);
       setFeedback({
         type: 'ok',
@@ -716,6 +804,19 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                 </div>
               </div>
 
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  الدرجة (اختياري)
+                </label>
+                <input
+                  list="operation-grades-list"
+                  value={recGrade}
+                  onChange={(e) => setRecGrade(e.target.value)}
+                  placeholder="مثال: درجة أولى / درجة ثانية / فرز"
+                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+              </div>
+
               {canEditMaxLimit && (
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -950,34 +1051,116 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                     <div>
                       <div className="text-slate-500">الفارق بعد الإضافة</div>
                       <div className="mt-0.5 font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
-                        {mfgQty
+                        {mfgTotalOutput > 0
                           ? formatNumber(
                               selectedMfgBatch.manufacturedQty +
-                                Number(mfgQty) -
+                                mfgTotalOutput -
                                 selectedMfgBatch.receivedQty
                             )
                           : '—'}
                       </div>
                     </div>
                   </div>
+                  {mfgGradeBalances.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 border-t border-slate-200/70 pt-2 dark:border-slate-700/70">
+                      {mfgGradeBalances.map((g) => (
+                        <span
+                          key={g.grade}
+                          className="rounded bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200 dark:bg-slate-900 dark:text-slate-200 dark:ring-slate-700"
+                        >
+                          {g.grade}: {formatNumber(g.manufacturedQty || g.receivedQty)} {selectedMfgItem?.unit}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  الكمية المصنّعة المضافة ({selectedMfgItem?.unit || 'وحدة'})
-                </label>
-                <input
-                  ref={mfgQtyRef}
-                  required
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  value={mfgQty}
-                  onChange={(e) => setMfgQty(e.target.value)}
-                  placeholder="0.00"
-                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-                />
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    مخرجات التصنيع حسب الدرجة ({selectedMfgItem?.unit || 'وحدة'})
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMfgOutputs((prev) => [
+                        ...prev,
+                        {
+                          id: `out-${Date.now()}-${prev.length}`,
+                          grade: prev.length === 1 ? 'درجة ثانية' : '',
+                          quantity: '',
+                        },
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-[#0F766E]/40 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0F766E] hover:bg-teal-50 dark:bg-slate-900 dark:text-teal-400"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>إضافة درجة أخرى</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {mfgOutputs.map((row, idx) => (
+                    <div key={row.id} className="grid grid-cols-12 items-center gap-2">
+                      <div className="col-span-6">
+                        <input
+                          list="operation-grades-list"
+                          value={row.grade}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setMfgOutputs((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, grade: val } : r))
+                            );
+                          }}
+                          placeholder="الدرجة (مثال: درجة أولى)"
+                          className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                        />
+                      </div>
+                      <div className={mfgOutputs.length > 1 ? 'col-span-5' : 'col-span-6'}>
+                        <input
+                          ref={idx === 0 ? mfgQtyRef : undefined}
+                          required={idx === 0}
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          value={row.quantity}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setMfgOutputs((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, quantity: val } : r))
+                            );
+                          }}
+                          placeholder="الكمية 0.00"
+                          className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                        />
+                      </div>
+                      {mfgOutputs.length > 1 && (
+                        <div className="col-span-1 flex justify-center">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMfgOutputs((prev) => prev.filter((r) => r.id !== row.id))
+                            }
+                            aria-label="حذف سطر الدرجة"
+                            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {mfgOutputs.length > 1 && (
+                  <div className="flex items-center justify-between rounded-md bg-teal-50/60 px-3 py-1.5 text-[11px] font-semibold text-[#0F766E] dark:bg-teal-950/30 dark:text-teal-300">
+                    <span>إجمالي مخرجات هذه الدفعة</span>
+                    <span className="font-mono tabular-nums">
+                      {formatNumber(mfgTotalOutput)} {selectedMfgItem?.unit || ''}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="grid gap-4 sm:grid-cols-3">
@@ -1083,6 +1266,39 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                       {formatNumber(availablePkgQty)} {selectedPkgItem?.unit}
                     </span>
                   </div>
+                  {hasPkgGradedMfg && (
+                    <div className="space-y-1.5 border-t border-slate-200/70 pt-2 dark:border-slate-700/70">
+                      <div className="text-[11px] font-medium text-slate-500">
+                        أرصدة الدرجات المتاحة للتعبئة (اضغط للاختيار):
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {pkgGradeBalances
+                          .filter((g) => g.manufacturedQty > 0)
+                          .map((g) => {
+                            const active = pkgGrade.trim() === g.grade;
+                            return (
+                              <button
+                                key={g.grade}
+                                type="button"
+                                onClick={() => {
+                                  setPkgGrade(active ? '' : g.grade);
+                                  if (!active && g.availableToPackageQty > 0) {
+                                    setPkgQty(String(g.availableToPackageQty));
+                                  }
+                                }}
+                                className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                  active
+                                    ? 'border-[#0F766E] bg-[#0F766E] text-white'
+                                    : 'border-slate-300 bg-white text-slate-700 hover:border-[#0F766E] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                                }`}
+                              >
+                                {g.grade}: {formatNumber(g.availableToPackageQty)} {selectedPkgItem?.unit}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1121,22 +1337,41 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                 </datalist>
               </div>
 
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  الكمية المنصرفة ({selectedPkgItem?.unit || 'وحدة'})
-                </label>
-                <input
-                  ref={pkgQtyRef}
-                  required
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  max={availablePkgQty || undefined}
-                  value={pkgQty}
-                  onChange={(e) => setPkgQty(e.target.value)}
-                  placeholder="0.00"
-                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-                />
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    الكمية المنصرفة ({selectedPkgItem?.unit || 'وحدة'})
+                  </label>
+                  <input
+                    ref={pkgQtyRef}
+                    required
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max={effectivePkgAvailable > 0 ? effectivePkgAvailable : undefined}
+                    value={pkgQty}
+                    onChange={(e) => setPkgQty(e.target.value)}
+                    placeholder="0.00"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                  {hasPkgGradedMfg && pkgGrade.trim() && (
+                    <div className="mt-1 text-[11px] font-medium text-[#0F766E] dark:text-teal-400">
+                      المتاح لـ ({pkgGrade.trim()}): {formatNumber(effectivePkgAvailable)} {selectedPkgItem?.unit}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    الدرجة (اختياري)
+                  </label>
+                  <input
+                    list="operation-grades-list"
+                    value={pkgGrade}
+                    onChange={(e) => setPkgGrade(e.target.value)}
+                    placeholder="مثال: درجة أولى / درجة ثانية"
+                    className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
               </div>
 
               <div className="grid gap-4 sm:grid-cols-3">
@@ -1212,11 +1447,11 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                 const item = state.items.find((i) => i.id === mv.itemId);
                 const batch = state.batches.find((b) => b.id === mv.batchId);
                 return (
-                  <li key={mv.id}>
+                  <li key={mv.id} className="flex items-start justify-between gap-2 px-5 py-3.5 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50">
                     <button
                       type="button"
                       onClick={() => onOpenBatch(mv.batchId)}
-                      className="flex min-h-[64px] w-full items-start justify-between gap-4 px-5 py-3.5 text-right transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                      className="flex min-h-[52px] min-w-0 flex-1 items-start justify-between gap-4 text-right"
                     >
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
@@ -1225,6 +1460,11 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                           <RoutingTag routing={batch?.routing} className="text-[11px]" />
                           <span className="text-slate-300 dark:text-slate-600">·</span>
                           <span className="truncate">{item?.name || '—'}</span>
+                          {mv.grade && (
+                            <span className="rounded bg-teal-50 px-1.5 py-0.5 text-[11px] font-semibold text-[#0F766E] dark:bg-teal-950/60 dark:text-teal-300">
+                              {mv.grade}
+                            </span>
+                          )}
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
                           <span>{mv.performedByName}</span>
@@ -1281,6 +1521,18 @@ export const StageFormsView: React.FC<StageFormProps> = ({
                         )}
                       </div>
                     </button>
+                    {canEditOperations && onEditMovement && (
+                      <button
+                        type="button"
+                        onClick={() => setEditingMovement(mv)}
+                        title="تعديل العملية"
+                        aria-label="تعديل العملية"
+                        className="mt-1 inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span className="hidden sm:inline">تعديل</span>
+                      </button>
+                    )}
                   </li>
                 );
               })}
@@ -1294,6 +1546,28 @@ export const StageFormsView: React.FC<StageFormProps> = ({
           <option key={loc} value={loc} />
         ))}
       </datalist>
+
+      <datalist id="operation-grades-list">
+        {uniqueGrades.map((g) => (
+          <option key={g} value={g} />
+        ))}
+      </datalist>
+
+      {canEditOperations && onEditMovement && (
+        <EditMovementModal
+          movement={editingMovement}
+          locations={uniqueLocations}
+          grades={uniqueGrades}
+          onClose={() => setEditingMovement(null)}
+          onSave={async (movementId, input) => {
+            const res = await onEditMovement(movementId, input);
+            if (res.message && !res.error) {
+              setFeedback({ type: 'ok', text: res.message });
+            }
+            return res;
+          }}
+        />
+      )}
 
       <CameraScannerModal
         open={scannerTarget !== null}

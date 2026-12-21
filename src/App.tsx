@@ -72,10 +72,13 @@ import {
   triggerEmergencyStopShip,
   type BatchQualitySpecsUpdate,
   updateBatchesRouting,
+  updateItemName,
   updateItemUnitCost,
+  updateStageMovement,
   type AddManufacturingInput,
   type AddPackagingInput,
   type AddReceivingInput,
+  type UpdateMovementInput,
 } from './services/dataService';
 import { useAutoUpdate } from './hooks/useAutoUpdate';
 import { LoginScreen } from './components/LoginScreen';
@@ -126,7 +129,9 @@ import {
   dbToggleUserActive,
   dbTriggerStopShip,
   dbUpdateBatchesRouting,
+  dbUpdateItemName,
   dbUpdateItemUnitCost,
+  dbUpdateStageMovement,
   fetchSupabaseDatabaseState,
   signInSupabase,
   signOutSupabase,
@@ -756,6 +761,39 @@ export default function App() {
     return { message: result.message };
   };
 
+  const handleUpdateItemName = async (
+    itemId: string,
+    newName: string
+  ): Promise<{ error?: string; message?: string }> => {
+    if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const item = state.items.find((i) => i.id === itemId);
+    const result = updateItemName(state, currentUser, itemId, newName);
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured && item) {
+      return runAwaitedCloudMutation(dbUpdateItemName(currentUser, item, newName));
+    }
+    setState(result.nextState);
+    return { message: result.message };
+  };
+
+  const handleEditMovement = async (
+    movementId: string,
+    input: UpdateMovementInput
+  ): Promise<{ error?: string; message?: string }> => {
+    if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
+    const mv = state.movements.find((m) => m.id === movementId);
+    const batch = mv ? state.batches.find((b) => b.id === mv.batchId) : undefined;
+    const result = updateStageMovement(state, currentUser, movementId, input);
+    if (result.error) return { error: result.error };
+    if (isSupabaseConfigured && mv && batch) {
+      return runAwaitedCloudMutation(
+        dbUpdateStageMovement(currentUser, mv, batch, state.workOrders, input)
+      );
+    }
+    setState(result.nextState);
+    return { message: result.message };
+  };
+
   const handleTriggerStopShip = async (
     batchId: string,
     reason: string
@@ -1302,10 +1340,12 @@ export default function App() {
               currentUser={currentUser}
               selectedItemId={selectedItemId}
               canViewFinance={hasPermission(currentUser, state.rolePermissions, 'view_financial_impact')}
+              canEditItemName={hasPermission(currentUser, state.rolePermissions, 'edit_item_name')}
               onSelectItem={setSelectedItemId}
               onCreateItem={handleCreateItem}
               onOpenBatch={setSelectedBatchId}
               onUpdateUnitCost={handleUpdateUnitCost}
+              onUpdateItemName={handleUpdateItemName}
             />
           )}
           {activeNav === 'batch_routing' && (
@@ -1327,6 +1367,7 @@ export default function App() {
               onPackagingSubmit={handlePackagingSubmit}
               onCreateItem={handleCreateItem}
               onOpenBatch={setSelectedBatchId}
+              onEditMovement={handleEditMovement}
             />
           )}
           {activeNav === 'batches' && (
@@ -1398,6 +1439,7 @@ export default function App() {
               mode={activeNav}
               state={state}
               currentUser={currentUser}
+              onEditMovement={handleEditMovement}
             />
           )}
         </main>
@@ -1602,6 +1644,7 @@ export default function App() {
         canHold={hasPermission(currentUser, state.rolePermissions, 'toggle_quality_hold')}
         canRoute={hasPermission(currentUser, state.rolePermissions, 'manage_batch_routing')}
         canEditMaxLimit={hasPermission(currentUser, state.rolePermissions, 'manage_batch_max_limit')}
+        canEditOperations={hasPermission(currentUser, state.rolePermissions, 'edit_operations')}
         canGenealogy={hasPermission(currentUser, state.rolePermissions, 'manage_batch_genealogy')}
         canAllocate={hasPermission(currentUser, state.rolePermissions, 'manage_allocations')}
         canViewFinance={hasPermission(currentUser, state.rolePermissions, 'view_financial_impact')}
@@ -1612,6 +1655,7 @@ export default function App() {
         onOpenItem={handleOpenItem}
         onSplitBatch={handleSplitBatch}
         onAllocateBatch={handleAllocateBatch}
+        onEditMovement={handleEditMovement}
         onOpenTraceability={handleOpenTraceability}
         onSelectBatch={setSelectedBatchId}
       />

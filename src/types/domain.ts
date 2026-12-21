@@ -26,7 +26,9 @@ export type PermissionKey =
   | 'manage_audit_rooms'
   | 'manage_users'
   | 'manage_permissions'
-  | 'view_audit_log';
+  | 'view_audit_log'
+  | 'edit_item_name'
+  | 'edit_operations';
 
 export interface RoleMetadata {
   key: UserRole;
@@ -175,6 +177,7 @@ export interface PublicAuditMovement {
   stage: MovementType;
   quantity: number;
   unit: string;
+  grade?: string;
   location?: string;
   workOrderCode?: string;
   lineName?: string;
@@ -201,6 +204,7 @@ export interface StageMovement {
   stage: MovementType;
   quantity: number;
   unit: string;
+  grade?: string;
   location?: string;
   workOrderCode?: string;
   lineName?: string;

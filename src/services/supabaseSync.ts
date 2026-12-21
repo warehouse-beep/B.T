@@ -31,6 +31,7 @@ import {
   sanitizeAuditCode,
   sanitizePesticides,
   type BatchQualitySpecsUpdate,
+  type UpdateMovementInput,
 } from './dataService';
 
 interface ProfileRow {
@@ -143,6 +144,7 @@ interface MovementRow {
   item_id: string;
   stage: MovementType;
   quantity: number | string;
+  grade?: string | null;
   location?: string | null;
   work_order_code: string | null;
   line_name: string | null;
@@ -529,6 +531,7 @@ export async function fetchSupabaseDatabaseState(): Promise<{
         stage: mv.stage,
         quantity: toNum(mv.quantity),
         unit: item?.unit || '',
+        grade: mv.grade || undefined,
         location: mv.location || batch?.warehouseLocation || undefined,
         workOrderCode: mv.work_order_code || undefined,
         lineName: mv.line_name || undefined,
@@ -720,6 +723,7 @@ export async function dbRecordReceiving(
     warehouseLocation: string;
     quantity: number;
     maxCapacityQty?: number;
+    grade?: string;
     productionDate: string;
     expiryDate: string;
     shift?: 'صباحية' | 'مسائية' | 'ليلية';
@@ -730,6 +734,7 @@ export async function dbRecordReceiving(
   try {
     const client = requireClient();
     const code = input.batchCode.trim().toUpperCase();
+    const cleanGrade = input.grade?.trim() || null;
 
     // Try atomic SQL transaction RPC first
     const { error: rpcErr } = await client.rpc('record_receiving_tx', {
@@ -744,6 +749,7 @@ export async function dbRecordReceiving(
       p_reference_no: input.referenceNo?.trim() || null,
       p_notes: input.notes?.trim() || null,
       p_max_capacity_qty: input.maxCapacityQty ?? null,
+      p_grade: cleanGrade,
     });
 
     if (!rpcErr) {
@@ -816,7 +822,7 @@ export async function dbRecordReceiving(
     }
 
     const resolvedRecLoc = input.warehouseLocation.trim() || prevLocation || 'منطقة الاستلام الرئيسية';
-    const { error: mvErr } = await client.from('stage_movements').insert({
+    const mvRecPayload: Record<string, unknown> = {
       batch_id: batchId,
       item_id: input.itemId,
       stage: 'receiving',
@@ -826,7 +832,9 @@ export async function dbRecordReceiving(
       reference_no: input.referenceNo?.trim() || null,
       notes: input.notes?.trim() || null,
       performed_by: actor.id,
-    });
+    };
+    if (cleanGrade) mvRecPayload.grade = cleanGrade;
+    const { error: mvErr } = await client.from('stage_movements').insert(mvRecPayload);
 
     if (mvErr) {
       if (createdNewBatch) {
@@ -858,6 +866,7 @@ export async function dbRecordManufacturing(
   batch: BatchRecord,
   input: {
     quantity: number;
+    grade?: string;
     location?: string;
     lineName: string;
     shift: 'صباحية' | 'مسائية' | 'ليلية';
@@ -867,6 +876,7 @@ export async function dbRecordManufacturing(
   try {
     const client = requireClient();
     const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
+    const cleanGrade = input.grade?.trim() || null;
 
     const { error: rpcErr } = await client.rpc('record_manufacturing_tx', {
       p_batch_id: batch.id,
@@ -875,6 +885,7 @@ export async function dbRecordManufacturing(
       p_shift: input.shift,
       p_notes: input.notes?.trim() || null,
       p_location: resolvedLocation,
+      p_grade: cleanGrade,
     });
 
     if (!rpcErr) {
@@ -903,7 +914,7 @@ export async function dbRecordManufacturing(
       .eq('id', batch.id);
     if (batchErr) return { error: mapSupabaseErrorAr(batchErr.message) };
 
-    const { error: mvErr } = await client.from('stage_movements').insert({
+    const mvMfgPayload: Record<string, unknown> = {
       batch_id: batch.id,
       item_id: batch.itemId,
       stage: 'manufacturing',
@@ -913,7 +924,9 @@ export async function dbRecordManufacturing(
       shift: input.shift,
       notes: input.notes?.trim() || null,
       performed_by: actor.id,
-    });
+    };
+    if (cleanGrade) mvMfgPayload.grade = cleanGrade;
+    const { error: mvErr } = await client.from('stage_movements').insert(mvMfgPayload);
     if (mvErr) {
       await client
         .from('batches')
@@ -956,6 +969,7 @@ export async function dbRecordPackaging(
   workOrder: WorkOrder | undefined,
   input: {
     quantity: number;
+    grade?: string;
     workOrderCode: string;
     location?: string;
     lineName?: string;
@@ -968,6 +982,7 @@ export async function dbRecordPackaging(
     const woCode = input.workOrderCode.trim().toUpperCase();
     const cleanLine = input.lineName?.trim() || 'خط التعبئة الرئيسي';
     const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
+    const cleanGrade = input.grade?.trim() || null;
 
     // 1. Try atomic PostgreSQL RPC transaction first
     const { error: rpcErr } = await client.rpc('record_packaging_tx', {
@@ -978,6 +993,7 @@ export async function dbRecordPackaging(
       p_shift: input.shift || null,
       p_notes: input.notes?.trim() || null,
       p_location: resolvedLocation,
+      p_grade: cleanGrade,
     });
 
     if (!rpcErr) {
@@ -1002,20 +1018,22 @@ export async function dbRecordPackaging(
       .eq('id', batch.id);
     if (batchErr) return { error: mapSupabaseErrorAr(batchErr.message) };
 
+    const mvPkgPayload: Record<string, unknown> = {
+      batch_id: batch.id,
+      item_id: batch.itemId,
+      stage: 'packaging',
+      quantity: input.quantity,
+      location: resolvedLocation,
+      work_order_code: woCode,
+      line_name: cleanLine,
+      shift: input.shift || null,
+      notes: input.notes?.trim() || null,
+      performed_by: actor.id,
+    };
+    if (cleanGrade) mvPkgPayload.grade = cleanGrade;
     const { data: mvInserted, error: mvErr } = await client
       .from('stage_movements')
-      .insert({
-        batch_id: batch.id,
-        item_id: batch.itemId,
-        stage: 'packaging',
-        quantity: input.quantity,
-        location: resolvedLocation,
-        work_order_code: woCode,
-        line_name: cleanLine,
-        shift: input.shift || null,
-        notes: input.notes?.trim() || null,
-        performed_by: actor.id,
-      })
+      .insert(mvPkgPayload)
       .select('id')
       .single();
 
@@ -1425,6 +1443,226 @@ export async function dbUpdateItemUnitCost(
     return { message: `تم تحديث التكلفة التقديرية للصنف ${item.name} وحفظها في السحابة.` };
   } catch (err) {
     return { error: mapSupabaseErrorAr(err instanceof Error ? err.message : 'تعذر تحديث التكلفة.') };
+  }
+}
+
+export async function dbUpdateItemName(
+  actor: AppUser,
+  item: ItemCatalog,
+  rawNewName: string
+): Promise<{ error?: string; message?: string }> {
+  try {
+    const client = requireClient();
+    const cleanName = rawNewName.trim().replace(/\s+/g, ' ');
+    if (!cleanName) return { error: 'يرجى إدخال اسم صالح للصنف.' };
+
+    const { error: rpcErr } = await client.rpc('update_item_name_tx', {
+      p_item_id: item.id,
+      p_new_name: cleanName,
+    });
+    if (!rpcErr) {
+      return { message: `تم تحديث اسم الصنف إلى "${cleanName}" وحفظه في السحابة.` };
+    }
+    if (!isMissingRpcError(rpcErr.message, rpcErr.code)) {
+      return { error: mapSupabaseErrorAr(rpcErr.message) };
+    }
+
+    const { error } = await client
+      .from('items')
+      .update({ name: cleanName })
+      .eq('id', item.id);
+    if (error) return { error: mapSupabaseErrorAr(error.message) };
+
+    await writeAuditSupabase(
+      actor.id,
+      'تعديل اسم الصنف',
+      'item',
+      item.sku,
+      `تم تغيير اسم الصنف من "${item.name}" إلى "${cleanName}".`
+    );
+    return { message: `تم تحديث اسم الصنف إلى "${cleanName}" وحفظه في السحابة.` };
+  } catch (err) {
+    return { error: mapSupabaseErrorAr(err instanceof Error ? err.message : 'تعذر تعديل اسم الصنف.') };
+  }
+}
+
+export async function dbUpdateStageMovement(
+  actor: AppUser,
+  mv: StageMovement,
+  batch: BatchRecord,
+  workOrders: WorkOrder[],
+  input: UpdateMovementInput
+): Promise<{ error?: string; message?: string }> {
+  try {
+    const client = requireClient();
+    const cleanQty = Number(Number(input.quantity).toFixed(2));
+    if (!Number.isFinite(cleanQty) || cleanQty <= 0) {
+      return { error: 'يجب أن تكون الكمية أكبر من صفر.' };
+    }
+    const cleanGrade = input.grade !== undefined ? input.grade.trim() || null : mv.grade || null;
+    const cleanLocation =
+      input.location !== undefined
+        ? input.location.trim() || batch.warehouseLocation
+        : mv.location || batch.warehouseLocation;
+    const cleanWo =
+      mv.stage === 'packaging'
+        ? (input.workOrderCode !== undefined ? input.workOrderCode : mv.workOrderCode || '')
+            .trim()
+            .toUpperCase() || null
+        : null;
+    const cleanLine = input.lineName !== undefined ? input.lineName.trim() || null : mv.lineName || null;
+    const cleanShift = input.shift !== undefined ? input.shift || null : mv.shift || null;
+    const cleanRef = input.referenceNo !== undefined ? input.referenceNo.trim() || null : mv.referenceNo || null;
+    const cleanNotes = input.notes !== undefined ? input.notes.trim() || null : mv.notes || null;
+
+    const { error: rpcErr } = await client.rpc('update_stage_movement_tx', {
+      p_movement_id: mv.id,
+      p_quantity: cleanQty,
+      p_grade: cleanGrade,
+      p_location: cleanLocation,
+      p_work_order_code: cleanWo,
+      p_line_name: cleanLine,
+      p_shift: cleanShift,
+      p_reference_no: cleanRef,
+      p_notes: cleanNotes,
+    });
+    if (!rpcErr) {
+      return { message: `تم تعديل العملية للباتش ${batch.batchCode} وإعادة حساب الأرصدة في السحابة.` };
+    }
+    if (!isMissingRpcError(rpcErr.message, rpcErr.code)) {
+      return { error: mapSupabaseErrorAr(rpcErr.message) };
+    }
+
+    // Fallback with rollback safety when SQL RPC hasn't been deployed yet
+    const delta = Number((cleanQty - mv.quantity).toFixed(2));
+    const nextRec = mv.stage === 'receiving' ? Number((batch.receivedQty + delta).toFixed(2)) : batch.receivedQty;
+    const nextMfg =
+      mv.stage === 'manufacturing' ? Number((batch.manufacturedQty + delta).toFixed(2)) : batch.manufacturedQty;
+    const nextPkg = mv.stage === 'packaging' ? Number((batch.packagedQty + delta).toFixed(2)) : batch.packagedQty;
+
+    const nextStatus: BatchStatus =
+      batch.status === 'on_hold'
+        ? 'on_hold'
+        : nextMfg > 0 && nextPkg >= nextMfg
+        ? 'completed'
+        : nextPkg > 0
+        ? 'packaging'
+        : nextMfg > 0
+        ? 'manufacturing'
+        : 'received';
+
+    const mvUpdatePayload: Record<string, unknown> = {
+      quantity: cleanQty,
+      grade: cleanGrade,
+      location: cleanLocation,
+      work_order_code: cleanWo,
+      line_name: cleanLine,
+      shift: cleanShift,
+      reference_no: cleanRef,
+      notes: cleanNotes,
+    };
+
+    const { error: mvErr } = await client
+      .from('stage_movements')
+      .update(mvUpdatePayload)
+      .eq('id', mv.id);
+    if (mvErr) return { error: mapSupabaseErrorAr(mvErr.message) };
+
+    const now = new Date().toISOString();
+    const { error: batchErr } = await client
+      .from('batches')
+      .update({
+        received_qty: nextRec,
+        manufactured_qty: nextMfg,
+        packaged_qty: nextPkg,
+        status: nextStatus,
+        warehouse_location:
+          mv.stage === 'receiving' && cleanLocation ? cleanLocation : batch.warehouseLocation,
+        doc_version: (batch.docVersion ?? 1) + 1,
+        updated_at: now,
+      })
+      .eq('id', batch.id);
+    if (batchErr) {
+      await client
+        .from('stage_movements')
+        .update({
+          quantity: mv.quantity,
+          grade: mv.grade || null,
+          location: mv.location || null,
+          work_order_code: mv.workOrderCode || null,
+          line_name: mv.lineName || null,
+          shift: mv.shift || null,
+          reference_no: mv.referenceNo || null,
+          notes: mv.notes || null,
+        })
+        .eq('id', mv.id);
+      return { error: mapSupabaseErrorAr(batchErr.message) };
+    }
+
+    if (mv.stage === 'packaging') {
+      const oldWoCode = (mv.workOrderCode || '').trim().toUpperCase();
+      if (oldWoCode && oldWoCode === cleanWo && delta !== 0) {
+        const targetWo = workOrders.find((w) => w.orderCode.toUpperCase() === oldWoCode);
+        if (targetWo) {
+          const nextFul = Math.max(0, Number((targetWo.fulfilledQty + delta).toFixed(2)));
+          await client
+            .from('work_orders')
+            .update({
+              fulfilled_qty: nextFul,
+              status: nextFul >= targetWo.targetQty ? 'completed' : nextFul > 0 ? 'in_progress' : 'open',
+            })
+            .eq('id', targetWo.id);
+        }
+      } else if (oldWoCode !== (cleanWo || '')) {
+        if (oldWoCode) {
+          const oldWo = workOrders.find((w) => w.orderCode.toUpperCase() === oldWoCode);
+          if (oldWo) {
+            const nextFul = Math.max(0, Number((oldWo.fulfilledQty - mv.quantity).toFixed(2)));
+            await client
+              .from('work_orders')
+              .update({
+                fulfilled_qty: nextFul,
+                status: nextFul >= oldWo.targetQty ? 'completed' : nextFul > 0 ? 'in_progress' : 'open',
+              })
+              .eq('id', oldWo.id);
+          }
+        }
+        if (cleanWo) {
+          const newWo = workOrders.find((w) => w.orderCode.toUpperCase() === cleanWo);
+          if (newWo) {
+            const nextFul = Number((newWo.fulfilledQty + cleanQty).toFixed(2));
+            await client
+              .from('work_orders')
+              .update({
+                fulfilled_qty: nextFul,
+                status: nextFul >= newWo.targetQty ? 'completed' : nextFul > 0 ? 'in_progress' : 'open',
+              })
+              .eq('id', newWo.id);
+          } else {
+            await client.from('work_orders').insert({
+              order_code: cleanWo,
+              item_id: batch.itemId,
+              target_qty: cleanQty,
+              fulfilled_qty: cleanQty,
+              customer_or_line: cleanLine || 'خط التعبئة المباشر',
+              due_date: now.slice(0, 10),
+              status: 'in_progress',
+            });
+          }
+        }
+      }
+    }
+
+    await writeAuditSupabase(
+      actor.id,
+      'تعديل عملية مسجلة',
+      'movement',
+      batch.batchCode,
+      `تعديل الكمية من ${mv.quantity} إلى ${cleanQty}${cleanGrade ? ` · الدرجة: ${cleanGrade}` : ''}`
+    );
+    return { message: `تم تعديل العملية للباتش ${batch.batchCode} وحفظها في السحابة.` };
+  } catch (err) {
+    return { error: mapSupabaseErrorAr(err instanceof Error ? err.message : 'تعذر تعديل العملية.') };
   }
 }
 
@@ -1915,6 +2153,7 @@ export async function dbFetchPublicAuditRoomReport(accessCode: string): Promise<
       stage: String(m.stage || 'receiving') as MovementType,
       quantity: toNum(m.quantity as number | string),
       unit: String(m.unit || ''),
+      grade: m.grade ? String(m.grade) : undefined,
       location: m.location ? String(m.location) : undefined,
       workOrderCode: m.workOrderCode ? String(m.workOrderCode) : undefined,
       lineName: m.lineName ? String(m.lineName) : undefined,

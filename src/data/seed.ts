@@ -181,6 +181,18 @@ export const PERMISSION_CATALOG: PermissionMeta[] = [
     category: 'الإدارة والتقارير',
     description: 'مراجعة سجل العمليات غير القابل للتعديل.',
   },
+  {
+    key: 'edit_item_name',
+    label: 'تعديل اسم الصنف',
+    category: 'العمليات',
+    description: 'تعديل أسماء الأصناف المعرفة مسبقاً مع توثيق التغيير في سجل التدقيق.',
+  },
+  {
+    key: 'edit_operations',
+    label: 'تعديل العمليات المسجلة',
+    category: 'الرقابة والجودة',
+    description: 'تعديل كمية أو درجة أو موقع أو خط أو ملاحظات أي حركة استلام أو تصنيع أو تعبئة مسجلة مع إعادة حساب الأرصدة تلقائياً.',
+  },
 ];
 
 export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
