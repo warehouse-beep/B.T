@@ -1959,3 +1959,630 @@ $$;
 
 grant execute on function public.update_stage_movement_tx(uuid, numeric, text, text, text, text, text, text, text) to authenticated;
 
+-- 19. Item Nature (طبيعة الصنف) tracking in Manufacturing & Packaging + per-nature balance check & reports
+alter table public.stage_movements add column if not exists item_nature text;
+create index if not exists idx_stage_movements_item_nature on public.stage_movements (item_nature);
+
+-- Drop previous RPC signatures before recreating with p_item_nature
+drop function if exists public.record_manufacturing_tx(uuid, numeric, text, text, text, text, text);
+drop function if exists public.record_packaging_tx(uuid, text, numeric, text, text, text, text, text);
+drop function if exists public.update_stage_movement_tx(uuid, numeric, text, text, text, text, text, text, text);
+
+create or replace function public.record_manufacturing_tx(
+  p_batch_id uuid,
+  p_quantity numeric,
+  p_line_name text,
+  p_shift text,
+  p_notes text default null,
+  p_location text default null,
+  p_grade text default null,
+  p_item_nature text default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_batch public.batches%rowtype;
+  v_new_mfg numeric;
+  v_next_status text;
+  v_location text;
+  v_grade text := nullif(trim(coalesce(p_grade, '')), '');
+  v_nature text := nullif(trim(coalesce(p_item_nature, '')), '');
+  v_label text := '';
+begin
+  if v_uid is null or not public.has_app_permission('create_manufacturing') then
+    raise exception 'ليس لديك صلاحية تسجيل التصنيع.';
+  end if;
+  if p_quantity is null or p_quantity <= 0 then
+    raise exception 'يجب أن تكون الكمية المصنعة أكبر من صفر.';
+  end if;
+
+  select * into v_batch from public.batches where id = p_batch_id for update;
+  if not found then
+    raise exception 'الباتش المحدد غير موجود.';
+  end if;
+  if v_batch.status = 'on_hold' then
+    raise exception 'هذا الباتش موقوف للجودة ولا يمكن التصنيع عليه حالياً.';
+  end if;
+
+  v_location := coalesce(nullif(trim(coalesce(p_location, '')), ''), v_batch.warehouse_location, 'الموقع الرئيسي');
+  v_new_mfg := round((v_batch.manufactured_qty + p_quantity)::numeric, 2);
+  v_next_status := case
+    when v_batch.packaged_qty >= v_new_mfg and v_new_mfg > 0 then 'completed'
+    when v_batch.packaged_qty > 0 then 'packaging'
+    else 'manufacturing'
+  end;
+
+  update public.batches
+  set manufactured_qty = v_new_mfg,
+      status = v_next_status,
+      updated_at = now()
+  where id = v_batch.id;
+
+  insert into public.stage_movements (
+    batch_id, item_id, stage, quantity, item_nature, grade, location, line_name, shift, notes, performed_by
+  ) values (
+    v_batch.id,
+    v_batch.item_id,
+    'manufacturing',
+    round(p_quantity::numeric, 2),
+    v_nature,
+    v_grade,
+    v_location,
+    coalesce(nullif(trim(p_line_name), ''), 'خط التصنيع الرئيسي'),
+    nullif(trim(coalesce(p_shift, '')), ''),
+    nullif(trim(coalesce(p_notes, '')), ''),
+    v_uid
+  );
+
+  if v_batch.received_qty > 0 and (v_new_mfg > v_batch.received_qty * 1.02 or v_new_mfg < v_batch.received_qty * 0.85) then
+    insert into public.workflow_issues (batch_id, title, description, severity, status, reported_by)
+    values (
+      v_batch.id,
+      format('فارق كمية في التصنيع للباتش %s', v_batch.batch_code),
+      format('الكمية المستلمة %s مقابل المصنّع التراكمي %s.', v_batch.received_qty, v_new_mfg),
+      case when v_new_mfg > v_batch.received_qty * 1.02 then 'high' else 'medium' end,
+      'open',
+      v_uid
+    );
+  end if;
+
+  if v_nature is not null and v_grade is not null then
+    v_label := format(' (%s · %s)', v_nature, v_grade);
+  elsif v_nature is not null then
+    v_label := format(' (%s)', v_nature);
+  elsif v_grade is not null then
+    v_label := format(' (%s)', v_grade);
+  end if;
+
+  insert into public.audit_logs (actor_id, action, entity_type, entity_ref, details)
+  values (
+    v_uid,
+    'تسجيل كمية تصنيع',
+    'movement',
+    v_batch.batch_code,
+    format('تصنيع %s%s على %s (%s) — الموقع: %s', round(p_quantity::numeric, 2), v_label, coalesce(nullif(trim(p_line_name), ''), 'خط التصنيع الرئيسي'), coalesce(p_shift, ''), v_location)
+  );
+
+  return jsonb_build_object('batch_id', v_batch.id, 'manufactured_qty', v_new_mfg);
+end;
+$$;
+
+create or replace function public.record_packaging_tx(
+  p_batch_id uuid,
+  p_work_order_code text,
+  p_quantity numeric,
+  p_line_name text default null,
+  p_shift text default null,
+  p_notes text default null,
+  p_location text default null,
+  p_grade text default null,
+  p_item_nature text default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_batch public.batches%rowtype;
+  v_wo public.work_orders%rowtype;
+  v_wo_code text := upper(trim(coalesce(p_work_order_code, '')));
+  v_avail numeric;
+  v_new_pkg numeric;
+  v_next_status text;
+  v_next_fulfilled numeric;
+  v_clean_line text := coalesce(nullif(trim(p_line_name), ''), 'خط التعبئة الرئيسي');
+  v_location text;
+  v_grade text := nullif(trim(coalesce(p_grade, '')), '');
+  v_nature text := nullif(trim(coalesce(p_item_nature, '')), '');
+  v_combo_mfg numeric := 0;
+  v_combo_pkg numeric := 0;
+  v_has_nature_mfg boolean := false;
+  v_grade_mfg numeric := 0;
+  v_grade_pkg numeric := 0;
+  v_label text := '';
+begin
+  if v_uid is null or not public.has_app_permission('create_packaging') then
+    raise exception 'ليس لديك صلاحية صرف وتعبئة الباتشات.';
+  end if;
+  if v_wo_code = '' then
+    raise exception 'يجب ربط عملية الصرف برقم أمر الشغل.';
+  end if;
+  if p_quantity is null or p_quantity <= 0 then
+    raise exception 'يجب أن تكون الكمية المنصرفة أكبر من صفر.';
+  end if;
+
+  select * into v_batch from public.batches where id = p_batch_id for update;
+  if not found then
+    raise exception 'الباتش المحدد غير موجود.';
+  end if;
+  if v_batch.status = 'on_hold' then
+    raise exception 'محظور أمنياً: هذا الباتش موقوف للجودة حالياً.';
+  end if;
+  if v_batch.manufactured_qty <= 0 then
+    raise exception 'لا يمكن الصرف قبل تسجيل الكمية المصنعة من مهندس التصنيع.';
+  end if;
+
+  v_avail := round((v_batch.manufactured_qty - v_batch.packaged_qty)::numeric, 2);
+  if p_quantity > v_avail then
+    raise exception 'الكمية المطلوبة تتجاوز الرصيد المتاح للتعبئة.';
+  end if;
+
+  -- Check per-nature (+ optional grade) manufactured balance when tracked
+  select exists(
+    select 1 from public.stage_movements
+    where batch_id = v_batch.id
+      and stage = 'manufacturing'
+      and nullif(trim(coalesce(item_nature, '')), '') is not null
+  ) into v_has_nature_mfg;
+
+  if v_nature is not null and v_has_nature_mfg then
+    if v_grade is not null then
+      select coalesce(sum(quantity), 0) into v_combo_mfg
+      from public.stage_movements
+      where batch_id = v_batch.id
+        and stage = 'manufacturing'
+        and lower(trim(coalesce(item_nature, ''))) = lower(v_nature)
+        and lower(trim(coalesce(grade, ''))) = lower(v_grade);
+
+      select coalesce(sum(quantity), 0) into v_combo_pkg
+      from public.stage_movements
+      where batch_id = v_batch.id
+        and stage = 'packaging'
+        and lower(trim(coalesce(item_nature, ''))) = lower(v_nature)
+        and lower(trim(coalesce(grade, ''))) = lower(v_grade);
+
+      if p_quantity > round((v_combo_mfg - v_combo_pkg)::numeric, 2) then
+        raise exception 'الكمية المطلوبة تتجاوز الرصيد المتاح لـ (% · %): %.', v_nature, v_grade, greatest(0, round((v_combo_mfg - v_combo_pkg)::numeric, 2));
+      end if;
+    else
+      select coalesce(sum(quantity), 0) into v_combo_mfg
+      from public.stage_movements
+      where batch_id = v_batch.id
+        and stage = 'manufacturing'
+        and lower(trim(coalesce(item_nature, ''))) = lower(v_nature);
+
+      select coalesce(sum(quantity), 0) into v_combo_pkg
+      from public.stage_movements
+      where batch_id = v_batch.id
+        and stage = 'packaging'
+        and lower(trim(coalesce(item_nature, ''))) = lower(v_nature);
+
+      if p_quantity > round((v_combo_mfg - v_combo_pkg)::numeric, 2) then
+        raise exception 'الكمية المطلوبة تتجاوز الرصيد المتاح للطبيعة (%): %.', v_nature, greatest(0, round((v_combo_mfg - v_combo_pkg)::numeric, 2));
+      end if;
+    end if;
+  elsif v_grade is not null then
+    select coalesce(sum(quantity), 0) into v_grade_mfg
+    from public.stage_movements
+    where batch_id = v_batch.id and stage = 'manufacturing' and lower(trim(coalesce(grade, ''))) = lower(v_grade);
+
+    if v_grade_mfg > 0 then
+      select coalesce(sum(quantity), 0) into v_grade_pkg
+      from public.stage_movements
+      where batch_id = v_batch.id and stage = 'packaging' and lower(trim(coalesce(grade, ''))) = lower(v_grade);
+
+      if p_quantity > round((v_grade_mfg - v_grade_pkg)::numeric, 2) then
+        raise exception 'الكمية المطلوبة تتجاوز الرصيد المتاح من الدرجة (%): %.', v_grade, greatest(0, round((v_grade_mfg - v_grade_pkg)::numeric, 2));
+      end if;
+    end if;
+  end if;
+
+  v_location := coalesce(nullif(trim(coalesce(p_location, '')), ''), v_batch.warehouse_location, 'الموقع الرئيسي');
+  v_new_pkg := round((v_batch.packaged_qty + p_quantity)::numeric, 2);
+  v_next_status := case when v_new_pkg >= v_batch.manufactured_qty then 'completed' else 'packaging' end;
+
+  update public.batches
+  set packaged_qty = v_new_pkg,
+      status = v_next_status,
+      updated_at = now()
+  where id = v_batch.id;
+
+  insert into public.stage_movements (
+    batch_id, item_id, stage, quantity, item_nature, grade, location, work_order_code, line_name, shift, notes, performed_by
+  ) values (
+    v_batch.id,
+    v_batch.item_id,
+    'packaging',
+    round(p_quantity::numeric, 2),
+    v_nature,
+    v_grade,
+    v_location,
+    v_wo_code,
+    v_clean_line,
+    nullif(trim(coalesce(p_shift, '')), ''),
+    nullif(trim(coalesce(p_notes, '')), ''),
+    v_uid
+  );
+
+  select * into v_wo from public.work_orders where upper(order_code) = v_wo_code for update;
+  if found then
+    v_next_fulfilled := round((v_wo.fulfilled_qty + p_quantity)::numeric, 2);
+    update public.work_orders
+    set fulfilled_qty = v_next_fulfilled,
+        status = case when v_next_fulfilled >= target_qty then 'completed' else 'in_progress' end
+    where id = v_wo.id;
+  else
+    insert into public.work_orders (
+      order_code, item_id, target_qty, fulfilled_qty, customer_or_line, due_date, status
+    ) values (
+      v_wo_code,
+      v_batch.item_id,
+      round(p_quantity::numeric, 2),
+      round(p_quantity::numeric, 2),
+      v_clean_line,
+      current_date,
+      'in_progress'
+    );
+  end if;
+
+  if v_nature is not null and v_grade is not null then
+    v_label := format(' (%s · %s)', v_nature, v_grade);
+  elsif v_nature is not null then
+    v_label := format(' (%s)', v_nature);
+  elsif v_grade is not null then
+    v_label := format(' (%s)', v_grade);
+  end if;
+
+  insert into public.audit_logs (actor_id, action, entity_type, entity_ref, details)
+  values (
+    v_uid,
+    'صرف باتش وربط بأمر شغل',
+    'movement',
+    format('%s / %s', v_batch.batch_code, v_wo_code),
+    format('صرف %s%s لأمر الشغل %s على %s — الموقع: %s', round(p_quantity::numeric, 2), v_label, v_wo_code, v_clean_line, v_location)
+  );
+
+  return jsonb_build_object('batch_id', v_batch.id, 'packaged_qty', v_new_pkg, 'work_order_code', v_wo_code);
+end;
+$$;
+
+create or replace function public.update_stage_movement_tx(
+  p_movement_id uuid,
+  p_quantity numeric,
+  p_grade text default null,
+  p_location text default null,
+  p_work_order_code text default null,
+  p_line_name text default null,
+  p_shift text default null,
+  p_reference_no text default null,
+  p_notes text default null,
+  p_item_nature text default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_mv public.stage_movements%rowtype;
+  v_batch public.batches%rowtype;
+  v_old_qty numeric;
+  v_new_qty numeric;
+  v_delta numeric;
+  v_new_rec numeric;
+  v_new_mfg numeric;
+  v_new_pkg numeric;
+  v_next_status text;
+  v_clean_grade text := nullif(trim(coalesce(p_grade, '')), '');
+  v_clean_nature text := nullif(trim(coalesce(p_item_nature, '')), '');
+  v_clean_loc text := nullif(trim(coalesce(p_location, '')), '');
+  v_clean_wo text := nullif(upper(trim(coalesce(p_work_order_code, ''))), '');
+  v_old_wo text;
+  v_wo public.work_orders%rowtype;
+  v_next_fulfilled numeric;
+begin
+  if v_uid is null or not public.has_app_permission('edit_operations') then
+    raise exception 'ليس لديك صلاحية تعديل العمليات المسجلة.';
+  end if;
+  if p_quantity is null or p_quantity <= 0 then
+    raise exception 'يجب أن تكون الكمية أكبر من صفر.';
+  end if;
+
+  select * into v_mv from public.stage_movements where id = p_movement_id for update;
+  if not found then
+    raise exception 'العملية غير موجودة.';
+  end if;
+
+  select * into v_batch from public.batches where id = v_mv.batch_id for update;
+  if not found then
+    raise exception 'الباتش المرتبط بالعملية غير موجود.';
+  end if;
+
+  v_old_qty := v_mv.quantity;
+  v_new_qty := round(p_quantity::numeric, 2);
+  v_delta := round((v_new_qty - v_old_qty)::numeric, 2);
+  v_old_wo := nullif(upper(trim(coalesce(v_mv.work_order_code, ''))), '');
+
+  v_new_rec := v_batch.received_qty;
+  v_new_mfg := v_batch.manufactured_qty;
+  v_new_pkg := v_batch.packaged_qty;
+
+  if v_mv.stage = 'receiving' then
+    v_new_rec := greatest(0, round((v_batch.received_qty + v_delta)::numeric, 2));
+    if v_batch.max_capacity_qty is not null and v_new_rec > v_batch.max_capacity_qty then
+      raise exception 'الكمية المعدلة تتجاوز الحد الأقصى للباتش (%).', v_batch.max_capacity_qty;
+    end if;
+  elsif v_mv.stage = 'manufacturing' then
+    v_new_mfg := greatest(0, round((v_batch.manufactured_qty + v_delta)::numeric, 2));
+    if v_new_mfg < v_batch.packaged_qty then
+      raise exception 'لا يمكن تقليل الكمية المصنعة لأقل من الكمية المعبأة بالفعل (%).', v_batch.packaged_qty;
+    end if;
+  elsif v_mv.stage = 'packaging' then
+    if v_clean_wo is null then
+      raise exception 'عملية التعبئة يجب أن تظل مرتبطة بأمر شغل.';
+    end if;
+    v_new_pkg := greatest(0, round((v_batch.packaged_qty + v_delta)::numeric, 2));
+    if v_batch.manufactured_qty > 0 and v_new_pkg > v_batch.manufactured_qty then
+      raise exception 'الكمية المعبأة تتجاوز إجمالي المصنّع (%).', v_batch.manufactured_qty;
+    end if;
+  end if;
+
+  if v_batch.status = 'on_hold' then
+    v_next_status := 'on_hold';
+  elsif v_new_pkg >= v_new_mfg and v_new_mfg > 0 then
+    v_next_status := 'completed';
+  elsif v_new_pkg > 0 then
+    v_next_status := 'packaging';
+  elsif v_new_mfg > 0 then
+    v_next_status := 'manufacturing';
+  else
+    v_next_status := 'received';
+  end if;
+
+  update public.stage_movements
+  set quantity = v_new_qty,
+      item_nature = v_clean_nature,
+      grade = v_clean_grade,
+      location = coalesce(v_clean_loc, location),
+      work_order_code = case when v_mv.stage = 'packaging' then v_clean_wo else work_order_code end,
+      line_name = nullif(trim(coalesce(p_line_name, '')), ''),
+      shift = nullif(trim(coalesce(p_shift, '')), ''),
+      reference_no = nullif(trim(coalesce(p_reference_no, '')), ''),
+      notes = nullif(trim(coalesce(p_notes, '')), '')
+  where id = p_movement_id;
+
+  update public.batches
+  set received_qty = v_new_rec,
+      manufactured_qty = v_new_mfg,
+      packaged_qty = v_new_pkg,
+      warehouse_location = case when v_mv.stage = 'receiving' and v_clean_loc is not null then v_clean_loc else warehouse_location end,
+      status = v_next_status,
+      doc_version = coalesce(doc_version, 1) + 1,
+      updated_at = now()
+  where id = v_batch.id;
+
+  if v_mv.stage = 'packaging' then
+    if v_old_wo is not null and v_clean_wo is not null and v_old_wo <> v_clean_wo then
+      select * into v_wo from public.work_orders where upper(order_code) = v_old_wo for update;
+      if found then
+        v_next_fulfilled := greatest(0, round((v_wo.fulfilled_qty - v_old_qty)::numeric, 2));
+        update public.work_orders
+        set fulfilled_qty = v_next_fulfilled,
+            status = case when v_next_fulfilled >= target_qty then 'completed' when v_next_fulfilled > 0 then 'in_progress' else 'open' end
+        where id = v_wo.id;
+      end if;
+
+      select * into v_wo from public.work_orders where upper(order_code) = v_clean_wo for update;
+      if found then
+        v_next_fulfilled := round((v_wo.fulfilled_qty + v_new_qty)::numeric, 2);
+        update public.work_orders
+        set fulfilled_qty = v_next_fulfilled,
+            status = case when v_next_fulfilled >= target_qty then 'completed' else 'in_progress' end
+        where id = v_wo.id;
+      end if;
+    elsif v_old_wo is not null and v_delta <> 0 then
+      select * into v_wo from public.work_orders where upper(order_code) = v_old_wo for update;
+      if found then
+        v_next_fulfilled := greatest(0, round((v_wo.fulfilled_qty + v_delta)::numeric, 2));
+        update public.work_orders
+        set fulfilled_qty = v_next_fulfilled,
+            status = case when v_next_fulfilled >= target_qty then 'completed' when v_next_fulfilled > 0 then 'in_progress' else 'open' end
+        where id = v_wo.id;
+      end if;
+    end if;
+  end if;
+
+  insert into public.audit_logs (actor_id, action, entity_type, entity_ref, details)
+  values (
+    v_uid,
+    'تعديل عملية مسجلة',
+    'movement',
+    v_batch.batch_code,
+    format('تعديل (%s): الكمية %s → %s · الطبيعة: %s · الدرجة: %s · الموقع: %s', v_mv.stage, v_old_qty, v_new_qty, coalesce(v_clean_nature, '—'), coalesce(v_clean_grade, '—'), coalesce(v_clean_loc, v_mv.location, '—'))
+  );
+
+  return jsonb_build_object('movement_id', p_movement_id, 'batch_id', v_batch.id);
+end;
+$$;
+
+grant execute on function public.record_manufacturing_tx(uuid, numeric, text, text, text, text, text, text) to authenticated;
+grant execute on function public.record_packaging_tx(uuid, text, numeric, text, text, text, text, text, text) to authenticated;
+grant execute on function public.update_stage_movement_tx(uuid, numeric, text, text, text, text, text, text, text, text) to authenticated;
+
+-- Update public audit room report to include itemNature and grade
+create or replace function public.get_public_audit_room_report(p_access_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_code text := upper(trim(coalesce(p_access_code, '')));
+  v_room public.audit_rooms%rowtype;
+  v_batches jsonb := '[]'::jsonb;
+  v_movements jsonb := '[]'::jsonb;
+begin
+  delete from public.audit_rooms where expires_at <= now();
+
+  if v_code = '' or length(v_code) > 64 then
+    return jsonb_build_object('valid', false, 'reason', 'not_found_or_expired');
+  end if;
+
+  select *
+  into v_room
+  from public.audit_rooms
+  where upper(access_code) = v_code
+    and is_active = true
+    and expires_at > now()
+  limit 1;
+
+  if not found then
+    return jsonb_build_object('valid', false, 'reason', 'not_found_or_expired');
+  end if;
+
+  with scoped_batches as (
+    select
+      b.id,
+      b.batch_code,
+      b.item_id,
+      b.warehouse_location,
+      b.received_qty,
+      b.manufactured_qty,
+      b.packaged_qty,
+      b.remaining_qty,
+      b.max_capacity_qty,
+      b.brix,
+      b.pesticides_tested,
+      b.pesticides,
+      b.status,
+      coalesce(nullif(trim(b.routing), ''), 'WAITING') as routing,
+      coalesce(b.doc_version, 1) as doc_version,
+      b.production_date,
+      b.expiry_date,
+      b.created_at,
+      i.name as item_name,
+      i.sku as item_sku,
+      i.unit as item_unit
+    from public.batches b
+    join public.items i on i.id = b.item_id
+    where (
+      v_room.routing_filter is null
+      or upper(coalesce(nullif(trim(b.routing), ''), 'WAITING')) = upper(v_room.routing_filter)
+    )
+    and (
+      coalesce(array_length(v_room.batch_codes, 1), 0) = 0
+      or upper(b.batch_code) = any(
+        select upper(x) from unnest(v_room.batch_codes) as x
+      )
+    )
+    order by b.created_at desc
+  )
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', sb.id,
+        'batchCode', sb.batch_code,
+        'itemId', sb.item_id,
+        'warehouseLocation', sb.warehouse_location,
+        'receivedQty', sb.received_qty,
+        'manufacturedQty', sb.manufactured_qty,
+        'packagedQty', sb.packaged_qty,
+        'remainingQty', sb.remaining_qty,
+        'maxCapacityQty', sb.max_capacity_qty,
+        'brix', sb.brix,
+        'pesticidesTested', sb.pesticides_tested,
+        'pesticides', sb.pesticides,
+        'status', sb.status,
+        'routing', sb.routing,
+        'docVersion', sb.doc_version,
+        'productionDate', sb.production_date,
+        'expiryDate', sb.expiry_date,
+        'itemName', sb.item_name,
+        'itemSku', sb.item_sku,
+        'itemUnit', sb.item_unit
+      )
+    ),
+    '[]'::jsonb
+  )
+  into v_batches
+  from scoped_batches sb;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', mv.id,
+        'batchId', mv.batch_id,
+        'batchCode', b.batch_code,
+        'itemId', mv.item_id,
+        'stage', mv.stage,
+        'quantity', mv.quantity,
+        'unit', coalesce(i.unit, ''),
+        'itemNature', mv.item_nature,
+        'grade', mv.grade,
+        'location', coalesce(nullif(trim(mv.location), ''), b.warehouse_location),
+        'workOrderCode', mv.work_order_code,
+        'lineName', mv.line_name,
+        'shift', mv.shift,
+        'performedByName', coalesce(p.full_name, 'فريق التشغيل'),
+        'createdAt', mv.created_at
+      )
+      order by mv.created_at desc
+    ),
+    '[]'::jsonb
+  )
+  into v_movements
+  from public.stage_movements mv
+  join public.batches b on b.id = mv.batch_id
+  join public.items i on i.id = mv.item_id
+  left join public.profiles p on p.id = mv.performed_by
+  where (
+    v_room.routing_filter is null
+    or upper(coalesce(nullif(trim(b.routing), ''), 'WAITING')) = upper(v_room.routing_filter)
+  )
+  and (
+    coalesce(array_length(v_room.batch_codes, 1), 0) = 0
+    or upper(b.batch_code) = any(
+      select upper(x) from unnest(v_room.batch_codes) as x
+    )
+  );
+
+  return jsonb_build_object(
+    'valid', true,
+    'room', jsonb_build_object(
+      'id', v_room.id,
+      'title', v_room.title,
+      'inspectorName', v_room.inspector_name,
+      'accessCode', v_room.access_code,
+      'routingFilter', v_room.routing_filter,
+      'batchCodes', coalesce(to_jsonb(v_room.batch_codes), '[]'::jsonb),
+      'expiresAt', v_room.expires_at,
+      'active', v_room.is_active,
+      'createdByName', v_room.created_by_name,
+      'createdAt', v_room.created_at
+    ),
+    'batches', v_batches,
+    'movements', v_movements
+  );
+end;
+$$;
+
+grant execute on function public.get_public_audit_room_report(text) to anon, authenticated;
+
+

@@ -28,9 +28,11 @@ import {
   formatNumber,
   getBatchFreeQty,
   getBatchGradeBalances,
+  getBatchNatureBalances,
   getBatchRouting,
   getDaysUntil,
   getUniqueGrades,
+  getUniqueItemNatures,
   getUniqueLocations,
   getUniqueRoutings,
   type BatchQualitySpecsUpdate,
@@ -137,8 +139,11 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
   const currentRouting = getBatchRouting(batch);
   const routingSuggestions = Array.from(new Set(['EU', 'FDA', 'DROP', DEFAULT_ROUTING, ...getUniqueRoutings(allBatches)]));
   const gradeBalances = getBatchGradeBalances(movements, batch.id);
+  const natureBalances = getBatchNatureBalances(movements, batch.id);
+  const hasNatureBreakdown = natureBalances.some((n) => n.itemNature);
   const uniqueLocations = getUniqueLocations(allBatches, movements);
   const uniqueGrades = getUniqueGrades(movements);
+  const uniqueNatures = getUniqueItemNatures(movements);
 
   const batchMovements = movements
     .filter((m) => m.batchId === batch.id)
@@ -382,37 +387,37 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
             </div>
           </div>
 
-          {gradeBalances.length > 0 && (
+          {hasNatureBreakdown ? (
             <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
               <div className="border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-200">
-                أرصدة الدرجات داخل الباتش
+                أرصدة الطبيعة والدرجات داخل الباتش
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-right text-xs">
                   <thead className="border-b border-slate-100 text-[11px] font-medium text-slate-500 dark:border-slate-800">
                     <tr>
-                      <th className="px-3.5 py-2">الدرجة</th>
-                      <th className="px-3 py-2 text-left">المستلم</th>
+                      <th className="px-3.5 py-2">طبيعة الصنف</th>
+                      <th className="px-3 py-2">الدرجة</th>
                       <th className="px-3 py-2 text-left">المصنّع</th>
                       <th className="px-3 py-2 text-left">المعبأ</th>
                       <th className="px-3.5 py-2 text-left">المتاح</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {gradeBalances.map((g) => (
-                      <tr key={g.grade}>
-                        <td className="px-3.5 py-2 font-semibold text-slate-900 dark:text-white">{g.grade}</td>
-                        <td className="px-3 py-2 text-left font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                          {formatNumber(g.receivedQty)}
+                    {natureBalances.map((n) => (
+                      <tr key={n.key}>
+                        <td className="px-3.5 py-2 font-semibold text-indigo-700 dark:text-indigo-300">
+                          {n.itemNature || 'عام'}
                         </td>
+                        <td className="px-3 py-2 text-slate-700 dark:text-slate-200">{n.grade || '—'}</td>
                         <td className="px-3 py-2 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
-                          {formatNumber(g.manufacturedQty)}
+                          {formatNumber(n.manufacturedQty)}
                         </td>
                         <td className="px-3 py-2 text-left font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                          {formatNumber(g.packagedQty)}
+                          {formatNumber(n.packagedQty)}
                         </td>
                         <td className="px-3.5 py-2 text-left font-mono font-bold tabular-nums text-slate-900 dark:text-white">
-                          {formatNumber(g.availableToPackageQty)}
+                          {formatNumber(n.availableToPackageQty)}
                         </td>
                       </tr>
                     ))}
@@ -420,6 +425,46 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                 </table>
               </div>
             </div>
+          ) : (
+            gradeBalances.length > 0 && (
+              <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
+                <div className="border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-200">
+                  أرصدة الدرجات داخل الباتش
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-right text-xs">
+                    <thead className="border-b border-slate-100 text-[11px] font-medium text-slate-500 dark:border-slate-800">
+                      <tr>
+                        <th className="px-3.5 py-2">الدرجة</th>
+                        <th className="px-3 py-2 text-left">المستلم</th>
+                        <th className="px-3 py-2 text-left">المصنّع</th>
+                        <th className="px-3 py-2 text-left">المعبأ</th>
+                        <th className="px-3.5 py-2 text-left">المتاح</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {gradeBalances.map((g) => (
+                        <tr key={g.grade}>
+                          <td className="px-3.5 py-2 font-semibold text-slate-900 dark:text-white">{g.grade}</td>
+                          <td className="px-3 py-2 text-left font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {formatNumber(g.receivedQty)}
+                          </td>
+                          <td className="px-3 py-2 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
+                            {formatNumber(g.manufacturedQty)}
+                          </td>
+                          <td className="px-3 py-2 text-left font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {formatNumber(g.packagedQty)}
+                          </td>
+                          <td className="px-3.5 py-2 text-left font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                            {formatNumber(g.availableToPackageQty)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )
           )}
 
           {canViewFinance && estRemainingValue > 0 && (
@@ -919,6 +964,11 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-white">
                             <span>{stageLabel}</span>
+                            {mv.itemNature && (
+                              <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                {mv.itemNature}
+                              </span>
+                            )}
                             {mv.grade && (
                               <span className="rounded bg-teal-50 px-1.5 py-0.5 text-[11px] font-semibold text-[#0F766E] dark:bg-teal-950/60 dark:text-teal-300">
                                 {mv.grade}
@@ -1004,6 +1054,7 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
           movement={editingMovement}
           locations={uniqueLocations}
           grades={uniqueGrades}
+          itemNatures={uniqueNatures}
           onClose={() => setEditingMovement(null)}
           onSave={async (movementId, input) => {
             const res = await onEditMovement(movementId, input);

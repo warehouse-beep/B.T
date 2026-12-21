@@ -482,6 +482,211 @@ export function getBatchGradeBalances(
     });
 }
 
+export const DEFAULT_ITEM_NATURE_SUGGESTIONS = [
+  'حب',
+  'شرائح',
+  'مكعبات',
+  'أنصاف',
+  'بيوريه',
+  'عصير',
+  'مفروم',
+  'مجمد',
+] as const;
+
+export interface NatureBalanceSummary {
+  key: string;
+  itemNature: string;
+  grade: string;
+  manufacturedQty: number;
+  packagedQty: number;
+  availableToPackageQty: number;
+}
+
+export function getUniqueItemNatures(movements: StageMovement[]): string[] {
+  const set = new Set<string>(DEFAULT_ITEM_NATURE_SUGGESTIONS);
+  for (const mv of movements) {
+    const n = mv.itemNature?.trim();
+    if (n) set.add(n);
+  }
+  const defaults = new Set<string>(DEFAULT_ITEM_NATURE_SUGGESTIONS);
+  const extras = Array.from(set)
+    .filter((n) => !defaults.has(n))
+    .sort((a, b) => a.localeCompare(b, 'ar'));
+  return [...DEFAULT_ITEM_NATURE_SUGGESTIONS, ...extras];
+}
+
+export function getBatchNatureBalances(
+  movements: StageMovement[],
+  batchId: string
+): NatureBalanceSummary[] {
+  const map = new Map<
+    string,
+    { itemNature: string; grade: string; manufacturedQty: number; packagedQty: number }
+  >();
+  for (const mv of movements) {
+    if (mv.batchId !== batchId) continue;
+    if (mv.stage !== 'manufacturing' && mv.stage !== 'packaging') continue;
+    const n = mv.itemNature?.trim() || '';
+    const g = mv.grade?.trim() || '';
+    if (!n && !g) continue;
+    const key = `${n.toLowerCase()}||${g.toLowerCase()}`;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { itemNature: n, grade: g, manufacturedQty: 0, packagedQty: 0 };
+      map.set(key, entry);
+    }
+    if (mv.stage === 'manufacturing') {
+      entry.manufacturedQty = Number((entry.manufacturedQty + mv.quantity).toFixed(2));
+    } else if (mv.stage === 'packaging') {
+      entry.packagedQty = Number((entry.packagedQty + mv.quantity).toFixed(2));
+    }
+  }
+  return Array.from(map.entries())
+    .map(([key, entry]) => ({
+      key,
+      itemNature: entry.itemNature,
+      grade: entry.grade,
+      manufacturedQty: entry.manufacturedQty,
+      packagedQty: entry.packagedQty,
+      availableToPackageQty: Math.max(
+        0,
+        Number((entry.manufacturedQty - entry.packagedQty).toFixed(2))
+      ),
+    }))
+    .sort((a, b) => {
+      const natCmp = (a.itemNature || 'ي').localeCompare(b.itemNature || 'ي', 'ar');
+      if (natCmp !== 0) return natCmp;
+      return (a.grade || 'ي').localeCompare(b.grade || 'ي', 'ar');
+    });
+}
+
+function formatNatureGradeTag(itemNature?: string, grade?: string): string {
+  const n = itemNature?.trim();
+  const g = grade?.trim();
+  if (n && g) return ` (${n} · ${g})`;
+  if (n) return ` (${n})`;
+  if (g) return ` (${g})`;
+  return '';
+}
+
+export interface ItemNatureAnalyticsRow {
+  key: string;
+  itemId: string;
+  itemName: string;
+  itemSku: string;
+  unit: string;
+  itemNature: string;
+  batchCount: number;
+  batchCodes: string[];
+  manufacturingCount: number;
+  packagingCount: number;
+  manufacturedQty: number;
+  packagedQty: number;
+  remainingQty: number;
+  gradesBreakdown: string;
+}
+
+export function getItemNatureAnalytics(
+  state: AppDatabaseState,
+  options?: {
+    itemId?: string;
+    itemNature?: string;
+    locationFilter?: string;
+  }
+): ItemNatureAnalyticsRow[] {
+  const batchById = new Map(state.batches.map((b) => [b.id, b]));
+  const itemById = new Map(state.items.map((i) => [i.id, i]));
+  const locFilter = options?.locationFilter && options.locationFilter !== 'all' ? options.locationFilter : null;
+  const itemFilter = options?.itemId && options.itemId !== 'all' ? options.itemId : null;
+  const natureFilter = options?.itemNature && options.itemNature !== 'all' ? options.itemNature : null;
+
+  const acc = new Map<
+    string,
+    {
+      itemId: string;
+      itemName: string;
+      itemSku: string;
+      unit: string;
+      itemNature: string;
+      batchCodes: Set<string>;
+      manufacturingCount: number;
+      packagingCount: number;
+      manufacturedQty: number;
+      packagedQty: number;
+      gradeTotals: Map<string, number>;
+    }
+  >();
+
+  for (const mv of state.movements) {
+    if (mv.stage !== 'manufacturing' && mv.stage !== 'packaging') continue;
+    if (itemFilter && mv.itemId !== itemFilter) continue;
+    if (locFilter && getMovementLocation(mv, batchById) !== locFilter) continue;
+    const nat = mv.itemNature?.trim() || 'غير محدد';
+    if (natureFilter && nat !== natureFilter) continue;
+
+    const item = itemById.get(mv.itemId);
+    const key = `${mv.itemId}||${nat.toLowerCase()}`;
+    let row = acc.get(key);
+    if (!row) {
+      row = {
+        itemId: mv.itemId,
+        itemName: item?.name || 'صنف غير معروف',
+        itemSku: item?.sku || '—',
+        unit: item?.unit || mv.unit || '',
+        itemNature: nat,
+        batchCodes: new Set<string>(),
+        manufacturingCount: 0,
+        packagingCount: 0,
+        manufacturedQty: 0,
+        packagedQty: 0,
+        gradeTotals: new Map<string, number>(),
+      };
+      acc.set(key, row);
+    }
+    row.batchCodes.add(mv.batchCode);
+    if (mv.stage === 'manufacturing') {
+      row.manufacturingCount += 1;
+      row.manufacturedQty = Number((row.manufacturedQty + mv.quantity).toFixed(2));
+      const g = mv.grade?.trim();
+      if (g) {
+        row.gradeTotals.set(g, Number(((row.gradeTotals.get(g) || 0) + mv.quantity).toFixed(2)));
+      }
+    } else {
+      row.packagingCount += 1;
+      row.packagedQty = Number((row.packagedQty + mv.quantity).toFixed(2));
+    }
+  }
+
+  return Array.from(acc.entries())
+    .map(([key, row]) => {
+      const codes = Array.from(row.batchCodes).sort((a, b) => a.localeCompare(b, 'en'));
+      const gradesBreakdown = Array.from(row.gradeTotals.entries())
+        .map(([g, q]) => `${g}: ${formatNumber(q)}`)
+        .join(' | ');
+      return {
+        key,
+        itemId: row.itemId,
+        itemName: row.itemName,
+        itemSku: row.itemSku,
+        unit: row.unit,
+        itemNature: row.itemNature,
+        batchCount: codes.length,
+        batchCodes: codes,
+        manufacturingCount: row.manufacturingCount,
+        packagingCount: row.packagingCount,
+        manufacturedQty: row.manufacturedQty,
+        packagedQty: row.packagedQty,
+        remainingQty: Math.max(0, Number((row.manufacturedQty - row.packagedQty).toFixed(2))),
+        gradesBreakdown,
+      };
+    })
+    .sort((a, b) => {
+      const nameCmp = a.itemName.localeCompare(b.itemName, 'ar');
+      if (nameCmp !== 0) return nameCmp;
+      return b.manufacturedQty - a.manufacturedQty;
+    });
+}
+
 export interface AddReceivingInput {
   itemId: string;
   batchCode: string;
@@ -500,6 +705,7 @@ export interface AddReceivingInput {
 export interface AddManufacturingInput {
   batchId: string;
   quantity: number;
+  itemNature?: string;
   grade?: string;
   location?: string;
   lineName: string;
@@ -511,6 +717,7 @@ export interface AddPackagingInput {
   batchId: string;
   workOrderCode: string;
   quantity: number;
+  itemNature?: string;
   grade?: string;
   location?: string;
   lineName: string;
@@ -520,6 +727,7 @@ export interface AddPackagingInput {
 
 export interface UpdateMovementInput {
   quantity: number;
+  itemNature?: string;
   grade?: string;
   location?: string;
   workOrderCode?: string;
@@ -699,7 +907,9 @@ export function recordManufacturing(
   });
 
   const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
+  const cleanNature = input.itemNature?.trim() || undefined;
   const cleanGrade = input.grade?.trim() || undefined;
+  const tag = formatNatureGradeTag(cleanNature, cleanGrade);
 
   const movement: StageMovement = {
     id: createId('mv'),
@@ -709,6 +919,7 @@ export function recordManufacturing(
     stage: 'manufacturing',
     quantity: input.quantity,
     unit: item.unit,
+    itemNature: cleanNature,
     grade: cleanGrade,
     location: resolvedLocation,
     lineName: input.lineName.trim() || 'خط التصنيع الرئيسي',
@@ -754,11 +965,11 @@ export function recordManufacturing(
       'تسجيل كمية مصنعة',
       'movement',
       batch.batchCode,
-      `تصنيع ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${cleanGrade ? ` (${cleanGrade})` : ''} على ${input.lineName || 'خط التصنيع الرئيسي'} — الموقع: ${resolvedLocation}.`
+      `تصنيع ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${tag} على ${input.lineName || 'خط التصنيع الرئيسي'} — الموقع: ${resolvedLocation}.`
     ),
   };
 
-  return { nextState, message: `تم تسجيل تصنيع ${formatNumber(input.quantity)} ${item.unit}${cleanGrade ? ` (${cleanGrade})` : ''} للباتش ${batch.batchCode}.` };
+  return { nextState, message: `تم تسجيل تصنيع ${formatNumber(input.quantity)} ${item.unit}${tag} للباتش ${batch.batchCode}.` };
 }
 
 export function recordPackaging(
@@ -789,8 +1000,27 @@ export function recordPackaging(
     };
   }
 
+  const cleanNature = input.itemNature?.trim() || undefined;
   const cleanGrade = input.grade?.trim() || undefined;
-  if (cleanGrade) {
+  const pkgTag = formatNatureGradeTag(cleanNature, cleanGrade);
+  const natureBalances = getBatchNatureBalances(state.movements, batch.id);
+  const hasNatureMfg = natureBalances.some((n) => n.itemNature && n.manufacturedQty > 0);
+  if (cleanNature && hasNatureMfg) {
+    const matchedRows = natureBalances.filter(
+      (n) =>
+        n.itemNature.toLowerCase() === cleanNature.toLowerCase() &&
+        (!cleanGrade || n.grade.toLowerCase() === cleanGrade.toLowerCase())
+    );
+    const totalMfg = Number(matchedRows.reduce((s, r) => s + r.manufacturedQty, 0).toFixed(2));
+    const totalPkg = Number(matchedRows.reduce((s, r) => s + r.packagedQty, 0).toFixed(2));
+    const comboAvail = Math.max(0, Number((totalMfg - totalPkg).toFixed(2)));
+    if (input.quantity > comboAvail) {
+      return {
+        nextState: state,
+        error: `الكمية المطلوبة لـ${pkgTag} هي ${formatNumber(input.quantity)} ${item.unit} وتتجاوز الرصيد المصنّع المتاح لها (${formatNumber(comboAvail)} ${item.unit}).`,
+      };
+    }
+  } else if (cleanGrade) {
     const gradeBalances = getBatchGradeBalances(state.movements, batch.id);
     const hasGradedMfg = gradeBalances.some((g) => g.manufacturedQty > 0);
     if (hasGradedMfg) {
@@ -864,6 +1094,7 @@ export function recordPackaging(
     stage: 'packaging',
     quantity: input.quantity,
     unit: item.unit,
+    itemNature: cleanNature,
     grade: cleanGrade,
     location: resolvedLocation,
     workOrderCode: woCode,
@@ -887,13 +1118,13 @@ export function recordPackaging(
       'صرف باتش وربط بأمر شغل',
       'movement',
       `${batch.batchCode} / ${woCode}`,
-      `صرف ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${cleanGrade ? ` (${cleanGrade})` : ''} لأمر الشغل ${woCode} — الموقع: ${resolvedLocation}. المتبقي: ${formatNumber(newRemaining)} ${item.unit}.`
+      `صرف ${formatNumber(input.quantity)} ${item.unit} من ${item.name}${pkgTag} لأمر الشغل ${woCode} — الموقع: ${resolvedLocation}. المتبقي: ${formatNumber(newRemaining)} ${item.unit}.`
     ),
   };
 
   return {
     nextState,
-    message: `تم صرف ${formatNumber(input.quantity)} ${item.unit}${cleanGrade ? ` (${cleanGrade})` : ''} وربطها بأمر الشغل ${woCode}.`,
+    message: `تم صرف ${formatNumber(input.quantity)} ${item.unit}${pkgTag} وربطها بأمر الشغل ${woCode}.`,
   };
 }
 
@@ -1056,6 +1287,8 @@ export function updateStageMovement(
   }
 
   const delta = Number((cleanQty - oldMv.quantity).toFixed(2));
+  const cleanNature =
+    input.itemNature !== undefined ? input.itemNature.trim() || undefined : oldMv.itemNature;
   const cleanGrade = input.grade !== undefined ? input.grade.trim() || undefined : oldMv.grade;
   const cleanLocation = input.location !== undefined ? input.location.trim() || batch.warehouseLocation : oldMv.location;
   const cleanLine = input.lineName !== undefined ? input.lineName.trim() || undefined : oldMv.lineName;
@@ -1109,11 +1342,27 @@ export function updateStageMovement(
       };
     }
 
-    // Check per-grade packaging limit when this batch uses graded manufacturing
-    if (cleanGrade) {
-      const simulatedMovements = state.movements.map((m) =>
-        m.id === oldMv.id ? { ...m, quantity: cleanQty, grade: cleanGrade } : m
+    // Check per-nature (+ grade) or per-grade packaging limit when tracked in manufacturing
+    const simulatedMovements = state.movements.map((m) =>
+      m.id === oldMv.id ? { ...m, quantity: cleanQty, itemNature: cleanNature, grade: cleanGrade } : m
+    );
+    const natureBalances = getBatchNatureBalances(simulatedMovements, batch.id);
+    const hasNatureMfg = natureBalances.some((n) => n.itemNature && n.manufacturedQty > 0);
+    if (cleanNature && hasNatureMfg) {
+      const matchedRows = natureBalances.filter(
+        (n) =>
+          n.itemNature.toLowerCase() === cleanNature.toLowerCase() &&
+          (!cleanGrade || n.grade.toLowerCase() === cleanGrade.toLowerCase())
       );
+      const totalMfg = Number(matchedRows.reduce((s, r) => s + r.manufacturedQty, 0).toFixed(2));
+      const totalPkg = Number(matchedRows.reduce((s, r) => s + r.packagedQty, 0).toFixed(2));
+      if (totalPkg > totalMfg) {
+        return {
+          nextState: state,
+          error: `الكمية المعبأة لـ${formatNatureGradeTag(cleanNature, cleanGrade)} تتجاوز الرصيد المصنّع لها (${formatNumber(totalMfg)} ${unitLabel}).`,
+        };
+      }
+    } else if (cleanGrade) {
       const gradeBalances = getBatchGradeBalances(simulatedMovements, batch.id);
       const hasGradedMfg = gradeBalances.some((g) => g.manufacturedQty > 0);
       if (hasGradedMfg) {
@@ -1162,6 +1411,7 @@ export function updateStageMovement(
   const updatedMovement: StageMovement = {
     ...oldMv,
     quantity: cleanQty,
+    itemNature: cleanNature,
     grade: cleanGrade,
     location: cleanLocation,
     workOrderCode: cleanWo,
@@ -1255,6 +1505,9 @@ export function updateStageMovement(
   const changes: string[] = [];
   if (cleanQty !== oldMv.quantity) {
     changes.push(`الكمية: ${formatNumber(oldMv.quantity)} ← ${formatNumber(cleanQty)} ${unitLabel}`);
+  }
+  if ((cleanNature || '') !== (oldMv.itemNature || '')) {
+    changes.push(`الطبيعة: ${oldMv.itemNature || 'بدون'} ← ${cleanNature || 'بدون'}`);
   }
   if ((cleanGrade || '') !== (oldMv.grade || '')) {
     changes.push(`الدرجة: ${oldMv.grade || 'بدون'} ← ${cleanGrade || 'بدون'}`);
@@ -2148,6 +2401,8 @@ export function getLocalPublicAuditRoomReport(
       quantity: m.quantity,
       unit: m.unit || itemById.get(m.itemId)?.unit || '',
       location: getMovementLocation(m, batchById),
+      itemNature: m.itemNature,
+      grade: m.grade,
       workOrderCode: m.workOrderCode,
       lineName: m.lineName,
       shift: m.shift,

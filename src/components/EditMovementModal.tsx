@@ -3,6 +3,7 @@ import { Check, Pencil, X } from 'lucide-react';
 import type { StageMovement } from '../types/domain';
 import {
   DEFAULT_GRADE_SUGGESTIONS,
+  DEFAULT_ITEM_NATURE_SUGGESTIONS,
   formatDateTimeAr,
   formatNumber,
   type UpdateMovementInput,
@@ -17,6 +18,7 @@ interface EditMovementModalProps {
   movement: StageMovement | null;
   locations: string[];
   grades: string[];
+  itemNatures?: string[];
   onClose: () => void;
   onSave: (movementId: string, input: UpdateMovementInput) => ActionResult | Promise<ActionResult>;
 }
@@ -31,10 +33,12 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
   movement,
   locations,
   grades,
+  itemNatures = [],
   onClose,
   onSave,
 }) => {
   const [quantity, setQuantity] = useState('');
+  const [itemNature, setItemNature] = useState('');
   const [grade, setGrade] = useState('');
   const [location, setLocation] = useState('');
   const [workOrderCode, setWorkOrderCode] = useState('');
@@ -48,6 +52,7 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
   useEffect(() => {
     if (!movement) return;
     setQuantity(String(movement.quantity));
+    setItemNature(movement.itemNature || '');
     setGrade(movement.grade || '');
     setLocation(movement.location || '');
     setWorkOrderCode(movement.workOrderCode || '');
@@ -62,6 +67,8 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
   if (!movement) return null;
 
   const gradeOptions = Array.from(new Set([...DEFAULT_GRADE_SUGGESTIONS, ...grades]));
+  const natureOptions = Array.from(new Set([...DEFAULT_ITEM_NATURE_SUGGESTIONS, ...itemNatures]));
+  const showNatureField = movement.stage !== 'receiving' || Boolean(movement.itemNature);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,6 +86,7 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
     try {
       const res = await onSave(movement.id, {
         quantity: numQty,
+        itemNature: showNatureField ? itemNature.trim() : undefined,
         grade: grade.trim(),
         location: location.trim(),
         workOrderCode: movement.stage === 'packaging' ? workOrderCode.trim().toUpperCase() : undefined,
@@ -156,6 +164,27 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
                 className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
               />
             </div>
+
+            {showNatureField && (
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  طبيعة الصنف (اختياري)
+                </label>
+                <input
+                  type="text"
+                  list="edit-movement-natures-list"
+                  value={itemNature}
+                  onChange={(e) => setItemNature(e.target.value)}
+                  placeholder="مثال: حب / شرائح / مكعبات / بيوريه"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+                <datalist id="edit-movement-natures-list">
+                  {natureOptions.map((n) => (
+                    <option key={n} value={n} />
+                  ))}
+                </datalist>
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-200">

@@ -177,6 +177,7 @@ export interface PublicAuditMovement {
   stage: MovementType;
   quantity: number;
   unit: string;
+  itemNature?: string;
   grade?: string;
   location?: string;
   workOrderCode?: string;
@@ -204,6 +205,7 @@ export interface StageMovement {
   stage: MovementType;
   quantity: number;
   unit: string;
+  itemNature?: string;
   grade?: string;
   location?: string;
   workOrderCode?: string;

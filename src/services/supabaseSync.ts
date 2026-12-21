@@ -144,6 +144,7 @@ interface MovementRow {
   item_id: string;
   stage: MovementType;
   quantity: number | string;
+  item_nature?: string | null;
   grade?: string | null;
   location?: string | null;
   work_order_code: string | null;
@@ -531,6 +532,7 @@ export async function fetchSupabaseDatabaseState(): Promise<{
         stage: mv.stage,
         quantity: toNum(mv.quantity),
         unit: item?.unit || '',
+        itemNature: mv.item_nature || undefined,
         grade: mv.grade || undefined,
         location: mv.location || batch?.warehouseLocation || undefined,
         workOrderCode: mv.work_order_code || undefined,
@@ -866,6 +868,7 @@ export async function dbRecordManufacturing(
   batch: BatchRecord,
   input: {
     quantity: number;
+    itemNature?: string;
     grade?: string;
     location?: string;
     lineName: string;
@@ -876,6 +879,7 @@ export async function dbRecordManufacturing(
   try {
     const client = requireClient();
     const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
+    const cleanNature = input.itemNature?.trim() || null;
     const cleanGrade = input.grade?.trim() || null;
 
     const { error: rpcErr } = await client.rpc('record_manufacturing_tx', {
@@ -886,6 +890,7 @@ export async function dbRecordManufacturing(
       p_notes: input.notes?.trim() || null,
       p_location: resolvedLocation,
       p_grade: cleanGrade,
+      p_item_nature: cleanNature,
     });
 
     if (!rpcErr) {
@@ -925,6 +930,7 @@ export async function dbRecordManufacturing(
       notes: input.notes?.trim() || null,
       performed_by: actor.id,
     };
+    if (cleanNature) mvMfgPayload.item_nature = cleanNature;
     if (cleanGrade) mvMfgPayload.grade = cleanGrade;
     const { error: mvErr } = await client.from('stage_movements').insert(mvMfgPayload);
     if (mvErr) {
@@ -969,6 +975,7 @@ export async function dbRecordPackaging(
   workOrder: WorkOrder | undefined,
   input: {
     quantity: number;
+    itemNature?: string;
     grade?: string;
     workOrderCode: string;
     location?: string;
@@ -982,6 +989,7 @@ export async function dbRecordPackaging(
     const woCode = input.workOrderCode.trim().toUpperCase();
     const cleanLine = input.lineName?.trim() || 'خط التعبئة الرئيسي';
     const resolvedLocation = input.location?.trim() || batch.warehouseLocation || 'الموقع الرئيسي';
+    const cleanNature = input.itemNature?.trim() || null;
     const cleanGrade = input.grade?.trim() || null;
 
     // 1. Try atomic PostgreSQL RPC transaction first
@@ -994,6 +1002,7 @@ export async function dbRecordPackaging(
       p_notes: input.notes?.trim() || null,
       p_location: resolvedLocation,
       p_grade: cleanGrade,
+      p_item_nature: cleanNature,
     });
 
     if (!rpcErr) {
@@ -1030,6 +1039,7 @@ export async function dbRecordPackaging(
       notes: input.notes?.trim() || null,
       performed_by: actor.id,
     };
+    if (cleanNature) mvPkgPayload.item_nature = cleanNature;
     if (cleanGrade) mvPkgPayload.grade = cleanGrade;
     const { data: mvInserted, error: mvErr } = await client
       .from('stage_movements')
@@ -1499,6 +1509,8 @@ export async function dbUpdateStageMovement(
     if (!Number.isFinite(cleanQty) || cleanQty <= 0) {
       return { error: 'يجب أن تكون الكمية أكبر من صفر.' };
     }
+    const cleanNature =
+      input.itemNature !== undefined ? input.itemNature.trim() || null : mv.itemNature || null;
     const cleanGrade = input.grade !== undefined ? input.grade.trim() || null : mv.grade || null;
     const cleanLocation =
       input.location !== undefined
@@ -1525,6 +1537,7 @@ export async function dbUpdateStageMovement(
       p_shift: cleanShift,
       p_reference_no: cleanRef,
       p_notes: cleanNotes,
+      p_item_nature: cleanNature,
     });
     if (!rpcErr) {
       return { message: `تم تعديل العملية للباتش ${batch.batchCode} وإعادة حساب الأرصدة في السحابة.` };
@@ -1561,6 +1574,7 @@ export async function dbUpdateStageMovement(
       reference_no: cleanRef,
       notes: cleanNotes,
     };
+    if (cleanNature || mv.itemNature) mvUpdatePayload.item_nature = cleanNature;
 
     const { error: mvErr } = await client
       .from('stage_movements')
@@ -1583,18 +1597,20 @@ export async function dbUpdateStageMovement(
       })
       .eq('id', batch.id);
     if (batchErr) {
+      const rollbackPayload: Record<string, unknown> = {
+        quantity: mv.quantity,
+        grade: mv.grade || null,
+        location: mv.location || null,
+        work_order_code: mv.workOrderCode || null,
+        line_name: mv.lineName || null,
+        shift: mv.shift || null,
+        reference_no: mv.referenceNo || null,
+        notes: mv.notes || null,
+      };
+      if (cleanNature || mv.itemNature) rollbackPayload.item_nature = mv.itemNature || null;
       await client
         .from('stage_movements')
-        .update({
-          quantity: mv.quantity,
-          grade: mv.grade || null,
-          location: mv.location || null,
-          work_order_code: mv.workOrderCode || null,
-          line_name: mv.lineName || null,
-          shift: mv.shift || null,
-          reference_no: mv.referenceNo || null,
-          notes: mv.notes || null,
-        })
+        .update(rollbackPayload)
         .eq('id', mv.id);
       return { error: mapSupabaseErrorAr(batchErr.message) };
     }
@@ -1658,7 +1674,7 @@ export async function dbUpdateStageMovement(
       'تعديل عملية مسجلة',
       'movement',
       batch.batchCode,
-      `تعديل الكمية من ${mv.quantity} إلى ${cleanQty}${cleanGrade ? ` · الدرجة: ${cleanGrade}` : ''}`
+      `تعديل الكمية من ${mv.quantity} إلى ${cleanQty}${cleanNature ? ` · الطبيعة: ${cleanNature}` : ''}${cleanGrade ? ` · الدرجة: ${cleanGrade}` : ''}`
     );
     return { message: `تم تعديل العملية للباتش ${batch.batchCode} وحفظها في السحابة.` };
   } catch (err) {
@@ -2153,6 +2169,7 @@ export async function dbFetchPublicAuditRoomReport(accessCode: string): Promise<
       stage: String(m.stage || 'receiving') as MovementType,
       quantity: toNum(m.quantity as number | string),
       unit: String(m.unit || ''),
+      itemNature: m.itemNature ? String(m.itemNature) : undefined,
       grade: m.grade ? String(m.grade) : undefined,
       location: m.location ? String(m.location) : undefined,
       workOrderCode: m.workOrderCode ? String(m.workOrderCode) : undefined,

@@ -11,9 +11,11 @@ import {
   getBatchRouting,
   getBatchValue,
   getBatchWaitingDays,
+  getItemNatureAnalytics,
   getLocationAnalytics,
   getMovementLocation,
   getUniqueGrades,
+  getUniqueItemNatures,
   getUniqueLocations,
   getUniqueRoutings,
   hasPermission,
@@ -32,10 +34,11 @@ interface ReportsViewProps {
   onEditMovement?: (movementId: string, input: UpdateMovementInput) => ActionResult | Promise<ActionResult>;
 }
 
-type ReportTab = 'consolidated' | 'locations' | 'receiving' | 'manufacturing' | 'packaging' | 'routing';
+type ReportTab = 'consolidated' | 'nature' | 'locations' | 'receiving' | 'manufacturing' | 'packaging' | 'routing';
 
 const REPORT_TABS: { id: ReportTab; label: string }[] = [
   { id: 'consolidated', label: 'التقرير المجمّع لكل المراحل' },
+  { id: 'nature', label: 'تقرير الصنف بالطبيعة' },
   { id: 'locations', label: 'تحليلات المواقع' },
   { id: 'receiving', label: 'تقرير الاستلام' },
   { id: 'manufacturing', label: 'تقرير التصنيع' },
@@ -56,6 +59,8 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
 
   const [activeTab, setActiveTab] = useState<ReportTab>('consolidated');
   const [locationFilter, setLocationFilter] = useState<string>('all');
+  const [natureItemFilter, setNatureItemFilter] = useState<string>('all');
+  const [natureTypeFilter, setNatureTypeFilter] = useState<string>('all');
   const [editingMovement, setEditingMovement] = useState<StageMovement | null>(null);
 
   const batchById = useMemo(() => new Map(state.batches.map((b) => [b.id, b])), [state.batches]);
@@ -70,6 +75,20 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     () => getUniqueGrades(state.movements),
     [state.movements]
   );
+
+  const uniqueNatures = useMemo(
+    () => getUniqueItemNatures(state.movements),
+    [state.movements]
+  );
+
+  const usedNatureOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of state.movements) {
+      if (m.stage !== 'manufacturing' && m.stage !== 'packaging') continue;
+      set.add(m.itemNature?.trim() || 'غير محدد');
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [state.movements]);
 
   const locationBatches = useMemo(() => {
     if (locationFilter === 'all') return state.batches;
@@ -187,6 +206,48 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     }
     return Array.from(map.values()).sort((a, b) => b.totalQty - a.totalQty);
   }, [manufacturingMovements]);
+
+  const mfgNatureBreakdown = useMemo(() => {
+    const map = new Map<string, { nature: string; count: number; totalQty: number }>();
+    for (const m of manufacturingMovements) {
+      const key = m.itemNature?.trim() || 'بدون طبيعة محددة';
+      const cur = map.get(key) || { nature: key, count: 0, totalQty: 0 };
+      cur.count += 1;
+      cur.totalQty = Number((cur.totalQty + m.quantity).toFixed(2));
+      map.set(key, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.totalQty - a.totalQty);
+  }, [manufacturingMovements]);
+
+  const itemNatureSummary = useMemo(
+    () =>
+      getItemNatureAnalytics(state, {
+        itemId: natureItemFilter,
+        itemNature: natureTypeFilter,
+        locationFilter,
+      }),
+    [state, natureItemFilter, natureTypeFilter, locationFilter]
+  );
+
+  const itemNatureTotals = useMemo(() => {
+    const manufactured = Number(itemNatureSummary.reduce((s, r) => s + r.manufacturedQty, 0).toFixed(2));
+    const packaged = Number(itemNatureSummary.reduce((s, r) => s + r.packagedQty, 0).toFixed(2));
+    const remaining = Number(itemNatureSummary.reduce((s, r) => s + r.remainingQty, 0).toFixed(2));
+    return { manufactured, packaged, remaining, combos: itemNatureSummary.length };
+  }, [itemNatureSummary]);
+
+  const natureFilteredMovements = useMemo(() => {
+    return state.movements
+      .filter((m) => {
+        if (m.stage !== 'manufacturing' && m.stage !== 'packaging') return false;
+        if (locationFilter !== 'all' && getMovementLocation(m, batchById) !== locationFilter) return false;
+        if (natureItemFilter !== 'all' && m.itemId !== natureItemFilter) return false;
+        const nat = m.itemNature?.trim() || 'غير محدد';
+        if (natureTypeFilter !== 'all' && nat !== natureTypeFilter) return false;
+        return true;
+      })
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }, [state.movements, batchById, locationFilter, natureItemFilter, natureTypeFilter]);
 
   const riskBatches = useMemo(() => {
     return locationBatches
@@ -308,6 +369,37 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
       return;
     }
 
+    if (activeTab === 'nature') {
+      exportCsvWithBom(
+        'tracking-item-by-nature-report.csv',
+        [
+          'رمز الصنف',
+          'اسم الصنف',
+          'طبيعة الصنف',
+          'الوحدة',
+          'عدد الباتشات',
+          'المصنّع',
+          'المعبأ',
+          'المتبقي للتعبئة',
+          'تفاصيل الدرجات',
+          'أرقام الباتشات',
+        ],
+        itemNatureSummary.map((r) => [
+          r.itemSku,
+          r.itemName,
+          r.itemNature,
+          r.unit,
+          r.batchCount,
+          r.manufacturedQty,
+          r.packagedQty,
+          r.remainingQty,
+          r.gradesBreakdown || '—',
+          r.batchCodes.join(' | '),
+        ])
+      );
+      return;
+    }
+
     if (activeTab === 'locations') {
       const headers = [
         'الموقع',
@@ -378,7 +470,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     if (activeTab === 'manufacturing') {
       exportCsvWithBom(
         'tracking-manufacturing-stage-report.csv',
-        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'الدرجة', 'الموقع', 'خط الإنتاج', 'الوردية', 'الكمية المصنّعة', 'الوحدة', 'الكفاءة %', 'المسؤول'],
+        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'طبيعة الصنف', 'الدرجة', 'الموقع', 'خط الإنتاج', 'الوردية', 'الكمية المصنّعة', 'الوحدة', 'الكفاءة %', 'المسؤول'],
         manufacturingMovements.map((m) => {
           const b = batchById.get(m.batchId);
           const it = itemById.get(m.itemId);
@@ -388,6 +480,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
             m.batchCode,
             b ? getBatchRouting(b) : '—',
             it?.name || '—',
+            m.itemNature || '—',
             m.grade || '—',
             getMovementLocation(m, batchById),
             m.lineName || '—',
@@ -405,7 +498,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     if (activeTab === 'packaging') {
       exportCsvWithBom(
         'tracking-packaging-stage-report.csv',
-        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'الدرجة', 'الموقع', 'أمر الشغل', 'الخط', 'الوردية', 'الكمية المنصرفة', 'الوحدة', 'المسؤول'],
+        ['الوقت', 'الباتش', 'التوجيه', 'الصنف', 'طبيعة الصنف', 'الدرجة', 'الموقع', 'أمر الشغل', 'الخط', 'الوردية', 'الكمية المنصرفة', 'الوحدة', 'المسؤول'],
         packagingMovements.map((m) => {
           const b = batchById.get(m.batchId);
           const it = itemById.get(m.itemId);
@@ -414,6 +507,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
             m.batchCode,
             b ? getBatchRouting(b) : '—',
             it?.name || '—',
+            m.itemNature || '—',
             m.grade || '—',
             getMovementLocation(m, batchById),
             m.workOrderCode || '—',
@@ -664,6 +758,222 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
         </div>
       )}
 
+      {/* TAB 1A: ITEM BY NATURE REPORT */}
+      {activeTab === 'nature' && (
+        <div className="space-y-5">
+          {/* Filters */}
+          <div className="no-print flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <div className="min-w-[180px] flex-1 sm:flex-none">
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">تصفية حسب الصنف</label>
+              <select
+                value={natureItemFilter}
+                onChange={(e) => setNatureItemFilter(e.target.value)}
+                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="all">كل الأصناف ({state.items.length})</option>
+                {state.items.map((it) => (
+                  <option key={it.id} value={it.id}>
+                    {it.name} ({it.sku})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="min-w-[180px] flex-1 sm:flex-none">
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">تصفية حسب طبيعة الصنف</label>
+              <select
+                value={natureTypeFilter}
+                onChange={(e) => setNatureTypeFilter(e.target.value)}
+                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="all">كل الطبائع ({usedNatureOptions.length})</option>
+                {usedNatureOptions.map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {(natureItemFilter !== 'all' || natureTypeFilter !== 'all') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setNatureItemFilter('all');
+                  setNatureTypeFilter('all');
+                }}
+                className="mt-5 min-h-[40px] rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+              >
+                مسح التصفية
+              </button>
+            )}
+          </div>
+
+          {/* KPI Strip */}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+              <div className="text-xs text-slate-500">عدد المجموعات (صنف × طبيعة)</div>
+              <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+                {itemNatureTotals.combos}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+              <div className="text-xs text-slate-500">إجمالي المُصنّع</div>
+              <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-[#0F766E] dark:text-teal-400">
+                {formatNumber(itemNatureTotals.manufactured)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+              <div className="text-xs text-slate-500">إجمالي المُعبّأ</div>
+              <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+                {formatNumber(itemNatureTotals.packaged)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+              <div className="text-xs text-slate-500">المتبقي للتعبئة</div>
+              <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-indigo-700 dark:text-indigo-300">
+                {formatNumber(itemNatureTotals.remaining)}
+              </div>
+            </div>
+          </div>
+
+          {/* Summary Table */}
+          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                ملخص الأصناف حسب طبيعة التصنيع ({itemNatureSummary.length})
+              </h2>
+            </div>
+            {itemNatureSummary.length === 0 ? (
+              <p className="p-12 text-center text-sm text-slate-500">
+                لا توجد عمليات تصنيع أو تعبئة مطابقة للتصفية الحالية.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50/70 font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
+                    <tr>
+                      <th className="px-4 py-3">الصنف</th>
+                      <th className="px-4 py-3">طبيعة الصنف</th>
+                      <th className="px-3 py-3 text-left">الباتشات</th>
+                      <th className="px-3 py-3 text-left">المُصنّع</th>
+                      <th className="px-3 py-3 text-left">المُعبّأ</th>
+                      <th className="px-3 py-3 text-left">المتبقي للتعبئة</th>
+                      <th className="px-4 py-3">توزيع الدرجات</th>
+                      <th className="px-4 py-3">أرقام الباتشات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {itemNatureSummary.map((r) => (
+                      <tr key={r.key}>
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-slate-900 dark:text-white">{r.itemName}</div>
+                          <div className="font-mono text-[11px] text-slate-500">{r.itemSku} · {r.unit}</div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className="inline-block rounded bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                            {r.itemNature}
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-left font-mono tabular-nums">{r.batchCount}</td>
+                        <td className="px-3 py-3 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
+                          {formatNumber(r.manufacturedQty)} {r.unit}
+                        </td>
+                        <td className="px-3 py-3 text-left font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                          {formatNumber(r.packagedQty)} {r.unit}
+                        </td>
+                        <td className="px-3 py-3 text-left font-mono font-bold tabular-nums text-indigo-700 dark:text-indigo-300">
+                          {formatNumber(r.remainingQty)} {r.unit}
+                        </td>
+                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">
+                          {r.gradesBreakdown || '—'}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {r.batchCodes.join('، ')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {/* Detailed Movements Table */}
+          <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                سجل التتبع التفصيلي للصنف والطبيعة ({natureFilteredMovements.length})
+              </h2>
+            </div>
+            {natureFilteredMovements.length === 0 ? (
+              <p className="p-10 text-center text-sm text-slate-500">لا توجد حركات مطابقة للتصفية.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-right text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50/70 font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
+                    <tr>
+                      <th className="px-4 py-3">الوقت</th>
+                      <th className="px-3 py-3">المرحلة</th>
+                      <th className="px-3 py-3">الباتش</th>
+                      <th className="px-3 py-3">الصنف</th>
+                      <th className="px-3 py-3">طبيعة الصنف</th>
+                      <th className="px-3 py-3">الدرجة</th>
+                      <th className="px-3 py-3">الموقع</th>
+                      <th className="px-3 py-3">الخط / أمر الشغل</th>
+                      <th className="px-3 py-3 text-left">الكمية</th>
+                      <th className="px-3 py-3">المسؤول</th>
+                      {canEditOperations && onEditMovement && <th className="no-print px-3 py-3 text-center">تعديل</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {natureFilteredMovements.map((m) => {
+                      const it = itemById.get(m.itemId);
+                      return (
+                        <tr key={m.id}>
+                          <td className="px-4 py-3 tabular-nums text-slate-500">{formatDateTimeAr(m.createdAt)}</td>
+                          <td className="px-3 py-3 font-semibold text-slate-700 dark:text-slate-200">
+                            {m.stage === 'manufacturing' ? 'تصنيع' : 'تعبئة'}
+                          </td>
+                          <td className="px-3 py-3 font-mono font-semibold text-slate-900 dark:text-white">{m.batchCode}</td>
+                          <td className="px-3 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
+                          <td className="px-3 py-3 font-semibold text-indigo-700 dark:text-indigo-300">
+                            {m.itemNature || 'غير محدد'}
+                          </td>
+                          <td className="px-3 py-3 text-[#0F766E] dark:text-teal-300">{m.grade || '—'}</td>
+                          <td className="px-3 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
+                          <td className="px-3 py-3 text-slate-600 dark:text-slate-300">
+                            {m.workOrderCode ? (
+                              <span className="font-mono font-semibold text-[#0F766E] dark:text-teal-400">{m.workOrderCode}</span>
+                            ) : (
+                              m.lineName || '—'
+                            )}
+                          </td>
+                          <td className="px-3 py-3 text-left font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
+                            {formatNumber(m.quantity)} {m.unit}
+                          </td>
+                          <td className="px-3 py-3 text-slate-600 dark:text-slate-300">{m.performedByName}</td>
+                          {canEditOperations && onEditMovement && (
+                            <td className="no-print px-3 py-3 text-center">
+                              <button
+                                type="button"
+                                onClick={() => setEditingMovement(m)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:border-[#0F766E] hover:text-[#0F766E] dark:border-slate-700 dark:text-slate-300"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                <span>تعديل</span>
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
       {/* TAB 1B: LOCATIONS ANALYTICS REPORT */}
       {activeTab === 'locations' && (
         <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
@@ -803,6 +1113,27 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
       {/* TAB 3: MANUFACTURING STAGE REPORT */}
       {activeTab === 'manufacturing' && (
         <div className="space-y-5">
+          {mfgNatureBreakdown.some((n) => n.nature !== 'بدون طبيعة محددة') && (
+            <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+              <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                ملخص مخرجات التصنيع حسب طبيعة الصنف
+              </h3>
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {mfgNatureBreakdown.map((n) => (
+                  <div
+                    key={n.nature}
+                    className="rounded-lg border border-indigo-200/70 bg-indigo-50/50 px-3 py-2.5 dark:border-indigo-900/50 dark:bg-indigo-950/20"
+                  >
+                    <div className="text-xs font-semibold text-indigo-800 dark:text-indigo-200">{n.nature}</div>
+                    <div className="mt-1 font-mono text-base font-bold tabular-nums text-indigo-700 dark:text-indigo-300">
+                      {formatNumber(n.totalQty)}
+                    </div>
+                    <div className="text-[11px] text-slate-500">{n.count} عملية</div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
           {mfgGradeBreakdown.some((g) => g.grade !== 'بدون درجة محددة') && (
             <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
               <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
@@ -841,6 +1172,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                       <th className="px-4 py-3">الباتش</th>
                       <th className="px-4 py-3">التوجيه</th>
                       <th className="px-4 py-3">الصنف</th>
+                      <th className="px-4 py-3">طبيعة الصنف</th>
                       <th className="px-4 py-3">الدرجة</th>
                       <th className="px-4 py-3">الموقع</th>
                       <th className="px-4 py-3">خط الإنتاج</th>
@@ -862,6 +1194,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                           <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-white">{m.batchCode}</td>
                           <td className="px-4 py-3">{b ? <RoutingTag routing={b.routing} /> : '—'}</td>
                           <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
+                          <td className="px-4 py-3 font-semibold text-indigo-700 dark:text-indigo-300">{m.itemNature || '—'}</td>
                           <td className="px-4 py-3 font-semibold text-[#0F766E] dark:text-teal-300">{m.grade || '—'}</td>
                           <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
                           <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{m.lineName || '—'}</td>
@@ -915,6 +1248,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                     <th className="px-4 py-3">الباتش</th>
                     <th className="px-4 py-3">التوجيه</th>
                     <th className="px-4 py-3">الصنف</th>
+                    <th className="px-4 py-3">طبيعة الصنف</th>
                     <th className="px-4 py-3">الدرجة</th>
                     <th className="px-4 py-3">الموقع</th>
                     <th className="px-4 py-3">أمر الشغل</th>
@@ -935,6 +1269,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                         <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-white">{m.batchCode}</td>
                         <td className="px-4 py-3">{b ? <RoutingTag routing={b.routing} /> : '—'}</td>
                         <td className="px-4 py-3 font-medium text-slate-900 dark:text-white">{it?.name || '—'}</td>
+                        <td className="px-4 py-3 font-semibold text-indigo-700 dark:text-indigo-300">{m.itemNature || '—'}</td>
                         <td className="px-4 py-3 text-slate-700 dark:text-slate-200">{m.grade || '—'}</td>
                         <td className="px-4 py-3 text-slate-600 dark:text-slate-300">{getMovementLocation(m, batchById)}</td>
                         <td className="px-4 py-3 font-mono font-semibold text-[#0F766E] dark:text-teal-400">
@@ -1089,6 +1424,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
           movement={editingMovement}
           locations={uniqueLocations}
           grades={uniqueGrades}
+          itemNatures={uniqueNatures}
           onClose={() => setEditingMovement(null)}
           onSave={onEditMovement}
         />
