@@ -1,3 +1,9 @@
+-- =============================================================================
+-- [ARCHIVE] تم استبدال هذا الملف التراكمي بالهيكل النظيف التالي:
+--   1) supabase/baseline.sql       ← المرجع الأساسي النظيف (نسخة واحدة نهائية)
+--   2) supabase/migrations/        ← مجلد الترقيات المرقّمة لكل تعديل مستقبلي
+-- محفوظ هنا كأرشيف تاريخي للأقسام 1 إلى 21 فقط. لا يُنصح بإضافة أقسام جديدة هنا.
+-- =============================================================================
 -- Tracking System — Supabase PostgreSQL Schema & Row Level Security (RLS)
 -- Execute this SQL in your Supabase SQL Editor when connecting your GitHub deployment to Supabase.
 
@@ -3552,12 +3558,6 @@ begin
       shift = v_clean_shift,
       reference_no = v_clean_ref,
       notes = v_clean_notes,
-      variance_qty = case
-        when v_mv.stage = 'manufacturing' then
-          case when v_is_moving then round((v_tgt_new_mfg - v_tgt_new_rec)::numeric, 2)
-               else round((v_src_new_mfg - v_src_new_rec)::numeric, 2) end
-        else variance_qty
-      end,
       created_at = coalesce(p_operation_at, created_at)
   where id = p_movement_id;
 

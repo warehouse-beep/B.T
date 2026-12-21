@@ -7,6 +7,7 @@ import {
   formatNumber,
   generateNextItemSku,
   getBatchRouting,
+  getItemNatureAnalytics,
   hasPermission,
 } from '../services/dataService';
 import { RoutingTag } from './RoutingTag';
@@ -92,9 +93,14 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
         a.routing === 'WAITING' ? -1 : b.routing === 'WAITING' ? 1 : a.routing.localeCompare(b.routing, 'ar')
       );
 
-      return { item, batches, received, manufactured, packaged, remaining, byRouting };
+      const natureGradeBreakdown = getItemNatureAnalytics(state, {
+        itemId: item.id,
+        splitByGrade: true,
+      });
+
+      return { item, batches, received, manufactured, packaged, remaining, byRouting, natureGradeBreakdown };
     });
-  }, [state.items, state.batches]);
+  }, [state]);
 
   const filteredStats = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -104,6 +110,11 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
         s.item.name.toLowerCase().includes(q) ||
         s.item.sku.toLowerCase().includes(q) ||
         s.item.category.toLowerCase().includes(q) ||
+        s.natureGradeBreakdown.some(
+          (ng) =>
+            ng.itemNature.toLowerCase().includes(q) ||
+            ng.grade.toLowerCase().includes(q)
+        ) ||
         s.batches.some(
           (b) =>
             b.batchCode.toLowerCase().includes(q) ||
@@ -326,7 +337,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
           type="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="بحث باسم الصنف أو رمزه أو رقم باتش أو توجيه..."
+          placeholder="بحث باسم الصنف أو رمزه أو الطبيعة أو الدرجة أو رقم باتش..."
           className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white pr-10 pl-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
         />
       </div>
@@ -387,6 +398,11 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
                               <span className="font-mono text-slate-500 tabular-nums">({gr.count})</span>
                             </span>
                           ))}
+                        </div>
+                      )}
+                      {st.natureGradeBreakdown.length > 0 && (
+                        <div className="text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+                          {st.natureGradeBreakdown.length} تفريع (طبيعة × درجة)
                         </div>
                       )}
                     </button>
@@ -573,6 +589,76 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* Nature + Grade Balance Breakdown */}
+                {activeStat.natureGradeBreakdown.length > 0 && (
+                  <div className="mt-4 border-t border-slate-100 pt-4 dark:border-slate-800">
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        تفريع رصيد الصنف بدمج (الطبيعة + الدرجة) ({activeStat.natureGradeBreakdown.length})
+                      </h3>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        إجمالي الحركات المصنّعة والمعبأة لكل توليفة
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                      <table className="w-full text-right text-xs">
+                        <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
+                          <tr>
+                            <th className="px-3 py-2">طبيعة الصنف</th>
+                            <th className="px-3 py-2">الدرجة</th>
+                            <th className="px-3 py-2 text-left">الباتشات</th>
+                            <th className="px-3 py-2 text-left">المُصنّع</th>
+                            <th className="px-3 py-2 text-left">المُعبّأ</th>
+                            <th className="px-3 py-2 text-left">المتبقي</th>
+                            <th className="px-3 py-2 text-left">نسبة الصرف</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {activeStat.natureGradeBreakdown.map((ng) => (
+                            <tr key={ng.key} className="bg-white dark:bg-slate-900">
+                              <td className="px-3 py-2">
+                                <span className="inline-block rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                  {ng.itemNature}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2">
+                                <span className="inline-block rounded bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-[#0F766E] dark:bg-teal-950/60 dark:text-teal-300">
+                                  {ng.grade || 'بدون درجة'}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-left font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                {ng.batchCount}
+                              </td>
+                              <td className="px-3 py-2 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
+                                {formatNumber(ng.manufacturedQty)}
+                              </td>
+                              <td className="px-3 py-2 text-left font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                                {formatNumber(ng.packagedQty)}
+                              </td>
+                              <td className="px-3 py-2 text-left font-mono font-bold tabular-nums text-indigo-700 dark:text-indigo-300">
+                                {formatNumber(ng.remainingQty)}
+                              </td>
+                              <td className="px-3 py-2 text-left">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <div className="h-1.5 w-12 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                                    <div
+                                      className="h-full rounded-full bg-[#0F766E]"
+                                      style={{ width: `${ng.fulfillmentPct}%` }}
+                                    />
+                                  </div>
+                                  <span className="font-mono text-[10px] font-semibold tabular-nums text-slate-600 dark:text-slate-300">
+                                    {ng.fulfillmentPct}%
+                                  </span>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
 
                 {/* Routing Breakdown */}
                 {activeStat.byRouting.length > 0 && (

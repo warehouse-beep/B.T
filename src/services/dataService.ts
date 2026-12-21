@@ -656,6 +656,16 @@ export function formatNatureGradeTag(itemNature?: string, grade?: string): strin
   return '';
 }
 
+export function normalizeArLabelKey(value?: string | null): string {
+  return (value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي');
+}
+
 export interface ItemNatureAnalyticsRow {
   key: string;
   itemId: string;
@@ -663,6 +673,7 @@ export interface ItemNatureAnalyticsRow {
   itemSku: string;
   unit: string;
   itemNature: string;
+  grade: string;
   batchCount: number;
   batchCodes: string[];
   manufacturingCount: number;
@@ -670,6 +681,7 @@ export interface ItemNatureAnalyticsRow {
   manufacturedQty: number;
   packagedQty: number;
   remainingQty: number;
+  fulfillmentPct: number;
   gradesBreakdown: string;
 }
 
@@ -678,14 +690,20 @@ export function getItemNatureAnalytics(
   options?: {
     itemId?: string;
     itemNature?: string;
+    grade?: string;
     locationFilter?: string;
+    splitByGrade?: boolean;
   }
 ): ItemNatureAnalyticsRow[] {
   const batchById = new Map(state.batches.map((b) => [b.id, b]));
   const itemById = new Map(state.items.map((i) => [i.id, i]));
   const locFilter = options?.locationFilter && options.locationFilter !== 'all' ? options.locationFilter : null;
   const itemFilter = options?.itemId && options.itemId !== 'all' ? options.itemId : null;
-  const natureFilter = options?.itemNature && options.itemNature !== 'all' ? options.itemNature : null;
+  const natureFilterKey =
+    options?.itemNature && options.itemNature !== 'all' ? normalizeArLabelKey(options.itemNature) : null;
+  const gradeFilterKey =
+    options?.grade && options.grade !== 'all' ? normalizeArLabelKey(options.grade) : null;
+  const splitByGrade = Boolean(options?.splitByGrade);
 
   const acc = new Map<
     string,
@@ -695,6 +713,7 @@ export function getItemNatureAnalytics(
       itemSku: string;
       unit: string;
       itemNature: string;
+      grade: string;
       batchCodes: Set<string>;
       manufacturingCount: number;
       packagingCount: number;
@@ -709,10 +728,16 @@ export function getItemNatureAnalytics(
     if (itemFilter && mv.itemId !== itemFilter) continue;
     if (locFilter && getMovementLocation(mv, batchById) !== locFilter) continue;
     const nat = mv.itemNature?.trim() || 'غير محدد';
-    if (natureFilter && nat !== natureFilter) continue;
+    const grd = mv.grade?.trim() || 'بدون درجة';
+    const natKey = normalizeArLabelKey(nat);
+    const grdKey = normalizeArLabelKey(grd);
+    if (natureFilterKey && natKey !== natureFilterKey) continue;
+    if (gradeFilterKey && grdKey !== gradeFilterKey) continue;
 
     const item = itemById.get(mv.itemId);
-    const key = `${mv.itemId}||${nat.toLowerCase()}`;
+    const key = splitByGrade
+      ? `${mv.itemId}||${natKey}||${grdKey}`
+      : `${mv.itemId}||${natKey}`;
     let row = acc.get(key);
     if (!row) {
       row = {
@@ -721,6 +746,7 @@ export function getItemNatureAnalytics(
         itemSku: item?.sku || '—',
         unit: item?.unit || mv.unit || '',
         itemNature: nat,
+        grade: splitByGrade ? grd : '',
         batchCodes: new Set<string>(),
         manufacturingCount: 0,
         packagingCount: 0,
@@ -750,6 +776,11 @@ export function getItemNatureAnalytics(
       const gradesBreakdown = Array.from(row.gradeTotals.entries())
         .map(([g, q]) => `${g}: ${formatNumber(q)}`)
         .join(' | ');
+      const remainingQty = Math.max(0, Number((row.manufacturedQty - row.packagedQty).toFixed(2)));
+      const fulfillmentPct =
+        row.manufacturedQty > 0
+          ? Math.min(100, Math.round((row.packagedQty / row.manufacturedQty) * 100))
+          : 0;
       return {
         key,
         itemId: row.itemId,
@@ -757,19 +788,27 @@ export function getItemNatureAnalytics(
         itemSku: row.itemSku,
         unit: row.unit,
         itemNature: row.itemNature,
+        grade: row.grade,
         batchCount: codes.length,
         batchCodes: codes,
         manufacturingCount: row.manufacturingCount,
         packagingCount: row.packagingCount,
         manufacturedQty: row.manufacturedQty,
         packagedQty: row.packagedQty,
-        remainingQty: Math.max(0, Number((row.manufacturedQty - row.packagedQty).toFixed(2))),
+        remainingQty,
+        fulfillmentPct,
         gradesBreakdown,
       };
     })
     .sort((a, b) => {
       const nameCmp = a.itemName.localeCompare(b.itemName, 'ar');
       if (nameCmp !== 0) return nameCmp;
+      if (splitByGrade) {
+        const natCmp = a.itemNature.localeCompare(b.itemNature, 'ar');
+        if (natCmp !== 0) return natCmp;
+        const grdCmp = a.grade.localeCompare(b.grade, 'ar');
+        if (grdCmp !== 0) return grdCmp;
+      }
       return b.manufacturedQty - a.manufacturedQty;
     });
 }

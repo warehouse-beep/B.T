@@ -19,6 +19,7 @@ import {
   getUniqueLocations,
   getUniqueRoutings,
   hasPermission,
+  normalizeArLabelKey,
   type UpdateMovementInput,
 } from '../services/dataService';
 import { ROLE_META } from '../data/seed';
@@ -38,7 +39,7 @@ type ReportTab = 'consolidated' | 'nature' | 'locations' | 'receiving' | 'manufa
 
 const REPORT_TABS: { id: ReportTab; label: string }[] = [
   { id: 'consolidated', label: 'التقرير المجمّع لكل المراحل' },
-  { id: 'nature', label: 'تقرير الصنف بالطبيعة' },
+  { id: 'nature', label: 'رصيد الصنف (الطبيعة + الدرجة)' },
   { id: 'locations', label: 'تحليلات المواقع' },
   { id: 'receiving', label: 'تقرير الاستلام' },
   { id: 'manufacturing', label: 'تقرير التصنيع' },
@@ -63,6 +64,8 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
   const [locationFilter, setLocationFilter] = useState<string>('all');
   const [natureItemFilter, setNatureItemFilter] = useState<string>('all');
   const [natureTypeFilter, setNatureTypeFilter] = useState<string>('all');
+  const [natureGradeFilter, setNatureGradeFilter] = useState<string>('all');
+  const [natureGroupByGrade, setNatureGroupByGrade] = useState<boolean>(true);
   const [editingMovement, setEditingMovement] = useState<StageMovement | null>(null);
 
   const batchById = useMemo(() => new Map(state.batches.map((b) => [b.id, b])), [state.batches]);
@@ -84,12 +87,25 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
   );
 
   const usedNatureOptions = useMemo(() => {
-    const set = new Set<string>();
+    const map = new Map<string, string>();
     for (const m of state.movements) {
       if (m.stage !== 'manufacturing' && m.stage !== 'packaging') continue;
-      set.add(m.itemNature?.trim() || 'غير محدد');
+      const label = m.itemNature?.trim() || 'غير محدد';
+      const key = normalizeArLabelKey(label);
+      if (!map.has(key)) map.set(key, label);
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [state.movements]);
+
+  const usedGradeOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of state.movements) {
+      if (m.stage !== 'manufacturing' && m.stage !== 'packaging') continue;
+      const label = m.grade?.trim() || 'بدون درجة';
+      const key = normalizeArLabelKey(label);
+      if (!map.has(key)) map.set(key, label);
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'ar'));
   }, [state.movements]);
 
   const locationBatches = useMemo(() => {
@@ -226,9 +242,11 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
       getItemNatureAnalytics(state, {
         itemId: natureItemFilter,
         itemNature: natureTypeFilter,
+        grade: natureGradeFilter,
         locationFilter,
+        splitByGrade: natureGroupByGrade,
       }),
-    [state, natureItemFilter, natureTypeFilter, locationFilter]
+    [state, natureItemFilter, natureTypeFilter, natureGradeFilter, locationFilter, natureGroupByGrade]
   );
 
   const itemNatureTotals = useMemo(() => {
@@ -239,17 +257,21 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
   }, [itemNatureSummary]);
 
   const natureFilteredMovements = useMemo(() => {
+    const natFilterKey = natureTypeFilter !== 'all' ? normalizeArLabelKey(natureTypeFilter) : null;
+    const grdFilterKey = natureGradeFilter !== 'all' ? normalizeArLabelKey(natureGradeFilter) : null;
     return state.movements
       .filter((m) => {
         if (m.stage !== 'manufacturing' && m.stage !== 'packaging') return false;
         if (locationFilter !== 'all' && getMovementLocation(m, batchById) !== locationFilter) return false;
         if (natureItemFilter !== 'all' && m.itemId !== natureItemFilter) return false;
         const nat = m.itemNature?.trim() || 'غير محدد';
-        if (natureTypeFilter !== 'all' && nat !== natureTypeFilter) return false;
+        const grd = m.grade?.trim() || 'بدون درجة';
+        if (natFilterKey && normalizeArLabelKey(nat) !== natFilterKey) return false;
+        if (grdFilterKey && normalizeArLabelKey(grd) !== grdFilterKey) return false;
         return true;
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [state.movements, batchById, locationFilter, natureItemFilter, natureTypeFilter]);
+  }, [state.movements, batchById, locationFilter, natureItemFilter, natureTypeFilter, natureGradeFilter]);
 
   const riskBatches = useMemo(() => {
     return locationBatches
@@ -372,33 +394,65 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     }
 
     if (activeTab === 'nature') {
-      exportCsvWithBom(
-        'tracking-item-by-nature-report.csv',
-        [
-          'رمز الصنف',
-          'اسم الصنف',
-          'طبيعة الصنف',
-          'الوحدة',
-          'عدد الباتشات',
-          'المصنّع',
-          'المعبأ',
-          'المتبقي للتعبئة',
-          'تفاصيل الدرجات',
-          'أرقام الباتشات',
-        ],
-        itemNatureSummary.map((r) => [
-          r.itemSku,
-          r.itemName,
-          r.itemNature,
-          r.unit,
-          r.batchCount,
-          r.manufacturedQty,
-          r.packagedQty,
-          r.remainingQty,
-          r.gradesBreakdown || '—',
-          r.batchCodes.join(' | '),
-        ])
-      );
+      if (natureGroupByGrade) {
+        exportCsvWithBom(
+          'tracking-item-nature-grade-report.csv',
+          [
+            'رمز الصنف',
+            'اسم الصنف',
+            'طبيعة الصنف',
+            'الدرجة',
+            'الوحدة',
+            'عدد الباتشات',
+            'المصنّع',
+            'المعبأ',
+            'المتبقي للتعبئة',
+            'نسبة التعبئة %',
+            'أرقام الباتشات',
+          ],
+          itemNatureSummary.map((r) => [
+            r.itemSku,
+            r.itemName,
+            r.itemNature,
+            r.grade || 'بدون درجة',
+            r.unit,
+            r.batchCount,
+            r.manufacturedQty,
+            r.packagedQty,
+            r.remainingQty,
+            `${r.fulfillmentPct}%`,
+            r.batchCodes.join(' | '),
+          ])
+        );
+      } else {
+        exportCsvWithBom(
+          'tracking-item-by-nature-report.csv',
+          [
+            'رمز الصنف',
+            'اسم الصنف',
+            'طبيعة الصنف',
+            'الوحدة',
+            'عدد الباتشات',
+            'المصنّع',
+            'المعبأ',
+            'المتبقي للتعبئة',
+            'تفاصيل الدرجات',
+            'أرقام الباتشات',
+          ],
+          itemNatureSummary.map((r) => [
+            r.itemSku,
+            r.itemName,
+            r.itemNature,
+            r.unit,
+            r.batchCount,
+            r.manufacturedQty,
+            r.packagedQty,
+            r.remainingQty,
+            r.gradesBreakdown || '—',
+            r.batchCodes.join(' | '),
+          ])
+        );
+      }
       return;
     }
 
@@ -764,8 +818,8 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
       {activeTab === 'nature' && (
         <div className="space-y-5">
           {/* Filters */}
-          <div className="no-print flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-            <div className="min-w-[180px] flex-1 sm:flex-none">
+          <div className="no-print flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <div className="min-w-[170px] flex-1 sm:flex-none">
               <label className="mb-1 block text-[11px] font-medium text-slate-500">تصفية حسب الصنف</label>
               <select
                 value={natureItemFilter}
@@ -780,8 +834,8 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                 ))}
               </select>
             </div>
-            <div className="min-w-[180px] flex-1 sm:flex-none">
-              <label className="mb-1 block text-[11px] font-medium text-slate-500">تصفية حسب طبيعة الصنف</label>
+            <div className="min-w-[160px] flex-1 sm:flex-none">
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">طبيعة الصنف</label>
               <select
                 value={natureTypeFilter}
                 onChange={(e) => setNatureTypeFilter(e.target.value)}
@@ -795,14 +849,57 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                 ))}
               </select>
             </div>
-            {(natureItemFilter !== 'all' || natureTypeFilter !== 'all') && (
+            <div className="min-w-[160px] flex-1 sm:flex-none">
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">الدرجة</label>
+              <select
+                value={natureGradeFilter}
+                onChange={(e) => setNatureGradeFilter(e.target.value)}
+                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="all">كل الدرجات ({usedGradeOptions.length})</option>
+                {usedGradeOptions.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <span className="mb-1 block text-[11px] font-medium text-slate-500">طريقة التجميع</span>
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950">
+                <button
+                  type="button"
+                  onClick={() => setNatureGroupByGrade(true)}
+                  className={`min-h-[34px] rounded-md px-3 text-[11px] font-semibold transition-colors ${
+                    natureGroupByGrade
+                      ? 'bg-[#0F766E] text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  دمج الطبيعة + الدرجة
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNatureGroupByGrade(false)}
+                  className={`min-h-[34px] rounded-md px-3 text-[11px] font-semibold transition-colors ${
+                    !natureGroupByGrade
+                      ? 'bg-[#0F766E] text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                  }`}
+                >
+                  حسب الطبيعة فقط
+                </button>
+              </div>
+            </div>
+            {(natureItemFilter !== 'all' || natureTypeFilter !== 'all' || natureGradeFilter !== 'all') && (
               <button
                 type="button"
                 onClick={() => {
                   setNatureItemFilter('all');
                   setNatureTypeFilter('all');
+                  setNatureGradeFilter('all');
                 }}
-                className="mt-5 min-h-[40px] rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                className="min-h-[40px] rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
               >
                 مسح التصفية
               </button>
@@ -812,7 +909,11 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
           {/* KPI Strip */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-              <div className="text-xs text-slate-500">عدد المجموعات (صنف × طبيعة)</div>
+              <div className="text-xs text-slate-500">
+                {natureGroupByGrade
+                  ? 'عدد التفريعات (صنف × طبيعة × درجة)'
+                  : 'عدد المجموعات (صنف × طبيعة)'}
+              </div>
               <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
                 {itemNatureTotals.combos}
               </div>
@@ -841,7 +942,9 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
           <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
             <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                ملخص الأصناف حسب طبيعة التصنيع ({itemNatureSummary.length})
+                {natureGroupByGrade
+                  ? `تفريع رصيد الصنف بدمج (الطبيعة + الدرجة) (${itemNatureSummary.length})`
+                  : `ملخص الأصناف حسب طبيعة التصنيع (${itemNatureSummary.length})`}
               </h2>
             </div>
             {itemNatureSummary.length === 0 ? (
@@ -855,11 +958,16 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                     <tr>
                       <th className="px-4 py-3">الصنف</th>
                       <th className="px-4 py-3">طبيعة الصنف</th>
+                      {natureGroupByGrade && <th className="px-4 py-3">الدرجة</th>}
                       <th className="px-3 py-3 text-left">الباتشات</th>
                       <th className="px-3 py-3 text-left">المُصنّع</th>
                       <th className="px-3 py-3 text-left">المُعبّأ</th>
                       <th className="px-3 py-3 text-left">المتبقي للتعبئة</th>
-                      <th className="px-4 py-3">توزيع الدرجات</th>
+                      {natureGroupByGrade ? (
+                        <th className="px-3 py-3 text-left">نسبة التعبئة</th>
+                      ) : (
+                        <th className="px-4 py-3">توزيع الدرجات</th>
+                      )}
                       <th className="px-4 py-3">أرقام الباتشات</th>
                     </tr>
                   </thead>
@@ -875,6 +983,13 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                             {r.itemNature}
                           </span>
                         </td>
+                        {natureGroupByGrade && (
+                          <td className="px-4 py-3">
+                            <span className="inline-block rounded bg-teal-50 px-2 py-0.5 text-xs font-semibold text-[#0F766E] dark:bg-teal-950/60 dark:text-teal-300">
+                              {r.grade || 'بدون درجة'}
+                            </span>
+                          </td>
+                        )}
                         <td className="px-3 py-3 text-left font-mono tabular-nums">{r.batchCount}</td>
                         <td className="px-3 py-3 text-left font-mono font-semibold tabular-nums text-[#0F766E] dark:text-teal-400">
                           {formatNumber(r.manufacturedQty)} {r.unit}
@@ -885,9 +1000,25 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
                         <td className="px-3 py-3 text-left font-mono font-bold tabular-nums text-indigo-700 dark:text-indigo-300">
                           {formatNumber(r.remainingQty)} {r.unit}
                         </td>
-                        <td className="px-4 py-3 text-slate-600 dark:text-slate-300">
-                          {r.gradesBreakdown || '—'}
-                        </td>
+                        {natureGroupByGrade ? (
+                          <td className="px-3 py-3 text-left">
+                            <div className="inline-flex items-center gap-2">
+                              <div className="h-1.5 w-14 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                                <div
+                                  className="h-full rounded-full bg-[#0F766E]"
+                                  style={{ width: `${r.fulfillmentPct}%` }}
+                                />
+                              </div>
+                              <span className="font-mono text-[11px] font-semibold tabular-nums text-slate-600 dark:text-slate-300">
+                                {r.fulfillmentPct}%
+                              </span>
+                            </div>
+                          </td>
+                        ) : (
+                          <td className="px-4 py-3 text-slate-600 dark:text-slate-300">
+                            {r.gradesBreakdown || '—'}
+                          </td>
+                        )}
                         <td className="px-4 py-3 font-mono text-[11px] text-slate-500 dark:text-slate-400">
                           {r.batchCodes.join('، ')}
                         </td>
