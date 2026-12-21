@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Layers, Pencil, Plus, Search, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Layers, Pencil, Plus, X } from 'lucide-react';
 import type { AppDatabaseState, AppUser, BatchStatus, ItemCatalog } from '../types/domain';
 import {
   formatCurrency,
@@ -11,6 +11,7 @@ import {
   hasPermission,
 } from '../services/dataService';
 import { RoutingTag } from './RoutingTag';
+import { SmartFilterBar, matchesSmartSearch } from './SmartFilterBar';
 
 type ActionResult = { error?: string; message?: string };
 
@@ -51,6 +52,11 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
   const allowRename = canEditItemName || hasPermission(currentUser, state.rolePermissions, 'edit_item_name');
 
   const [query, setQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [unitFilter, setUnitFilter] = useState<string>('all');
+  const [stockFilter, setStockFilter] = useState<'all' | 'available' | 'low_alert' | 'empty'>('all');
+  const [naturePresenceFilter, setNaturePresenceFilter] = useState<'all' | 'has_nature' | 'no_nature'>('all');
+  const [sortBy, setSortBy] = useState<'name' | 'remaining_desc' | 'batches_desc' | 'sku'>('name');
   const [showAdd, setShowAdd] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -102,26 +108,72 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
     });
   }, [state]);
 
+  const uniqueCategories = useMemo(() => {
+    const set = new Set<string>();
+    for (const it of state.items) {
+      if (it.category?.trim()) set.add(it.category.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [state.items]);
+
+  const uniqueUnits = useMemo(() => {
+    const set = new Set<string>();
+    for (const it of state.items) {
+      if (it.unit?.trim()) set.add(it.unit.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [state.items]);
+
   const filteredStats = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return itemStats;
-    return itemStats.filter(
-      (s) =>
-        s.item.name.toLowerCase().includes(q) ||
-        s.item.sku.toLowerCase().includes(q) ||
-        s.item.category.toLowerCase().includes(q) ||
-        s.natureGradeBreakdown.some(
-          (ng) =>
-            ng.itemNature.toLowerCase().includes(q) ||
-            ng.grade.toLowerCase().includes(q)
-        ) ||
-        s.batches.some(
-          (b) =>
-            b.batchCode.toLowerCase().includes(q) ||
-            getBatchRouting(b).toLowerCase().includes(q)
-        )
-    );
-  }, [itemStats, query]);
+    const matched = itemStats.filter((s) => {
+      if (categoryFilter !== 'all' && (s.item.category?.trim() || '') !== categoryFilter) return false;
+      if (unitFilter !== 'all' && s.item.unit !== unitFilter) return false;
+      if (stockFilter === 'available' && s.remaining <= 0) return false;
+      if (stockFilter === 'empty' && s.remaining > 0) return false;
+      if (stockFilter === 'low_alert') {
+        const isLow = s.item.minAlertQty > 0 && s.remaining <= s.item.minAlertQty;
+        if (!isLow) return false;
+      }
+      if (naturePresenceFilter === 'has_nature' && s.natureGradeBreakdown.length === 0) return false;
+      if (naturePresenceFilter === 'no_nature' && s.natureGradeBreakdown.length > 0) return false;
+
+      return matchesSmartSearch(query, [
+        s.item.name,
+        s.item.sku,
+        s.item.category,
+        s.item.unit,
+        ...s.natureGradeBreakdown.flatMap((ng) => [ng.itemNature, ng.grade]),
+        ...s.batches.flatMap((b) => [b.batchCode, getBatchRouting(b)]),
+      ]);
+    });
+
+    return [...matched].sort((a, b) => {
+      if (sortBy === 'remaining_desc') return b.remaining - a.remaining;
+      if (sortBy === 'batches_desc') return b.batches.length - a.batches.length;
+      if (sortBy === 'sku') return a.item.sku.localeCompare(b.item.sku, 'en');
+      return a.item.name.localeCompare(b.item.name, 'ar');
+    });
+  }, [itemStats, query, categoryFilter, unitFilter, stockFilter, naturePresenceFilter, sortBy]);
+
+  const advancedActiveCount =
+    (unitFilter !== 'all' ? 1 : 0) +
+    (naturePresenceFilter !== 'all' ? 1 : 0) +
+    (sortBy !== 'name' ? 1 : 0);
+
+  const activeFilterCount =
+    advancedActiveCount +
+    (query.trim() ? 1 : 0) +
+    (categoryFilter !== 'all' ? 1 : 0) +
+    (stockFilter !== 'all' ? 1 : 0);
+
+  const resetFilters = () => {
+    setQuery('');
+    setCategoryFilter('all');
+    setUnitFilter('all');
+    setStockFilter('all');
+    setNaturePresenceFilter('all');
+    setSortBy('name');
+  };
 
   const activeStat =
     filteredStats.find((s) => s.item.id === selectedItemId) ||
@@ -330,17 +382,92 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
         </form>
       )}
 
-      {/* Search */}
-      <div className="relative w-full max-w-md">
-        <Search className="pointer-events-none absolute right-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-        <input
-          type="search"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="بحث باسم الصنف أو رمزه أو الطبيعة أو الدرجة أو رقم باتش..."
-          className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white pr-10 pl-3 text-sm text-slate-900 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-        />
-      </div>
+      {/* Smart Filter Bar */}
+      <SmartFilterBar
+        query={query}
+        onQueryChange={setQuery}
+        searchPlaceholder="بحث ذكي باسم الصنف أو رمزه أو الطبيعة أو الدرجة أو رقم باتش..."
+        primaryControls={
+          <>
+            {uniqueCategories.length > 0 && (
+              <select
+                aria-label="تصفية حسب الفئة"
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="all">كل الفئات ({uniqueCategories.length})</option>
+                {uniqueCategories.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            )}
+            <select
+              aria-label="تصفية حسب حالة الرصيد"
+              value={stockFilter}
+              onChange={(e) => setStockFilter(e.target.value as 'all' | 'available' | 'low_alert' | 'empty')}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="all">كل حالات الرصيد</option>
+              <option value="available">متاح بالمخزن</option>
+              <option value="low_alert">تحت حد التنبيه</option>
+              <option value="empty">بدون رصيد (0)</option>
+            </select>
+          </>
+        }
+        advancedControls={
+          <>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">وحدة القياس</label>
+              <select
+                value={unitFilter}
+                onChange={(e) => setUnitFilter(e.target.value)}
+                className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="all">كل الوحدات</option>
+                {uniqueUnits.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">تفريع الطبيعة والدرجة</label>
+              <select
+                value={naturePresenceFilter}
+                onChange={(e) => setNaturePresenceFilter(e.target.value as 'all' | 'has_nature' | 'no_nature')}
+                className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="all">الكل</option>
+                <option value="has_nature">له تفريع (طبيعة + درجة)</option>
+                <option value="no_nature">بدون تفريع حتى الآن</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">ترتيب القائمة</label>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as 'name' | 'remaining_desc' | 'batches_desc' | 'sku')}
+                className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="name">اسم الصنف (أبجدي)</option>
+                <option value="remaining_desc">الأعلى رصيداً متبقياً</option>
+                <option value="batches_desc">الأكثر باتشات</option>
+                <option value="sku">رمز الصنف (SKU)</option>
+              </select>
+            </div>
+          </>
+        }
+        activeCount={activeFilterCount}
+        advancedActiveCount={advancedActiveCount}
+        onReset={resetFilters}
+        totalCount={state.items.length}
+        filteredCount={filteredStats.length}
+        countLabel="صنف"
+      />
 
       {filteredStats.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">

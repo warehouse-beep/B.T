@@ -25,6 +25,12 @@ import {
 import { ROLE_META } from '../data/seed';
 import { EditMovementModal } from './EditMovementModal';
 import { RoutingTag } from './RoutingTag';
+import {
+  SmartFilterBar,
+  matchesDateRange,
+  matchesSmartSearch,
+  type DatePresetId,
+} from './SmartFilterBar';
 
 type ActionResult = { error?: string; message?: string };
 
@@ -62,11 +68,27 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
 
   const [activeTab, setActiveTab] = useState<ReportTab>('consolidated');
   const [locationFilter, setLocationFilter] = useState<string>('all');
+  const [reportQuery, setReportQuery] = useState<string>('');
+  const [reportRoutingFilter, setReportRoutingFilter] = useState<string>('all');
+  const [reportShiftFilter, setReportShiftFilter] = useState<string>('all');
+  const [reportActorFilter, setReportActorFilter] = useState<string>('all');
+  const [reportDatePreset, setReportDatePreset] = useState<DatePresetId>('all');
+  const [reportDateFrom, setReportDateFrom] = useState<string>('');
+  const [reportDateTo, setReportDateTo] = useState<string>('');
   const [natureItemFilter, setNatureItemFilter] = useState<string>('all');
   const [natureTypeFilter, setNatureTypeFilter] = useState<string>('all');
   const [natureGradeFilter, setNatureGradeFilter] = useState<string>('all');
   const [natureGroupByGrade, setNatureGroupByGrade] = useState<boolean>(true);
   const [editingMovement, setEditingMovement] = useState<StageMovement | null>(null);
+
+  // Audit log smart filter state (unconditional hooks)
+  const [auditQuery, setAuditQuery] = useState<string>('');
+  const [auditActionFilter, setAuditActionFilter] = useState<string>('all');
+  const [auditActorFilter, setAuditActorFilter] = useState<string>('all');
+  const [auditEntityFilter, setAuditEntityFilter] = useState<string>('all');
+  const [auditDatePreset, setAuditDatePreset] = useState<DatePresetId>('all');
+  const [auditDateFrom, setAuditDateFrom] = useState<string>('');
+  const [auditDateTo, setAuditDateTo] = useState<string>('');
 
   const batchById = useMemo(() => new Map(state.batches.map((b) => [b.id, b])), [state.batches]);
   const itemById = useMemo(() => new Map(state.items.map((i) => [i.id, i])), [state.items]);
@@ -74,6 +96,11 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
   const uniqueLocations = useMemo(
     () => getUniqueLocations(state.batches, state.movements),
     [state.batches, state.movements]
+  );
+
+  const uniqueRoutings = useMemo(
+    () => getUniqueRoutings(state.batches),
+    [state.batches]
   );
 
   const uniqueGrades = useMemo(
@@ -85,6 +112,22 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     () => getUniqueItemNatures(state.movements),
     [state.movements]
   );
+
+  const uniqueShifts = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of state.movements) {
+      if (m.shift?.trim()) set.add(m.shift.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [state.movements]);
+
+  const uniqueActors = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of state.movements) {
+      if (m.performedByName?.trim()) set.add(m.performedByName.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [state.movements]);
 
   const usedNatureOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -108,23 +151,215 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'ar'));
   }, [state.movements]);
 
+  const auditActions = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of state.auditLogs) {
+      if (a.action?.trim()) set.add(a.action.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [state.auditLogs]);
+
+  const auditActors = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of state.auditLogs) {
+      if (a.actorName?.trim()) set.add(a.actorName.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [state.auditLogs]);
+
+  const filteredAuditLogs = useMemo(() => {
+    return state.auditLogs.filter((a) => {
+      if (auditActionFilter !== 'all' && a.action !== auditActionFilter) return false;
+      if (auditActorFilter !== 'all' && a.actorName !== auditActorFilter) return false;
+      if (auditEntityFilter !== 'all' && a.entityType !== auditEntityFilter) return false;
+      if (!matchesDateRange(a.createdAt, auditDateFrom, auditDateTo)) return false;
+      return matchesSmartSearch(auditQuery, [
+        a.actorName,
+        ROLE_META[a.actorRole]?.label,
+        a.action,
+        a.entityRef,
+        a.entityType,
+        a.details,
+      ]);
+    });
+  }, [
+    state.auditLogs,
+    auditActionFilter,
+    auditActorFilter,
+    auditEntityFilter,
+    auditDateFrom,
+    auditDateTo,
+    auditQuery,
+  ]);
+
+  const hasAdvancedReportFilters =
+    natureTypeFilter !== 'all' ||
+    natureGradeFilter !== 'all' ||
+    reportShiftFilter !== 'all' ||
+    reportActorFilter !== 'all';
+
+  const hasAnyReportFilter =
+    locationFilter !== 'all' ||
+    reportRoutingFilter !== 'all' ||
+    natureItemFilter !== 'all' ||
+    hasAdvancedReportFilters ||
+    Boolean(reportQuery.trim()) ||
+    Boolean(reportDateFrom || reportDateTo);
+
+  const reportAdvancedActiveCount =
+    (natureTypeFilter !== 'all' ? 1 : 0) +
+    (natureGradeFilter !== 'all' ? 1 : 0) +
+    (reportShiftFilter !== 'all' ? 1 : 0) +
+    (reportActorFilter !== 'all' ? 1 : 0);
+
+  const reportActiveCount =
+    reportAdvancedActiveCount +
+    (locationFilter !== 'all' ? 1 : 0) +
+    (reportRoutingFilter !== 'all' ? 1 : 0) +
+    (natureItemFilter !== 'all' ? 1 : 0) +
+    (reportQuery.trim() ? 1 : 0) +
+    (reportDateFrom || reportDateTo ? 1 : 0);
+
+  const resetReportFilters = () => {
+    setLocationFilter('all');
+    setReportQuery('');
+    setReportRoutingFilter('all');
+    setReportShiftFilter('all');
+    setReportActorFilter('all');
+    setReportDatePreset('all');
+    setReportDateFrom('');
+    setReportDateTo('');
+    setNatureItemFilter('all');
+    setNatureTypeFilter('all');
+    setNatureGradeFilter('all');
+  };
+
+  // Filtered movements obeying ALL active report filters
+  const scopedMovements = useMemo(() => {
+    const natFilterKey = natureTypeFilter !== 'all' ? normalizeArLabelKey(natureTypeFilter) : null;
+    const grdFilterKey = natureGradeFilter !== 'all' ? normalizeArLabelKey(natureGradeFilter) : null;
+    return state.movements.filter((m) => {
+      if (locationFilter !== 'all' && getMovementLocation(m, batchById) !== locationFilter) return false;
+      if (natureItemFilter !== 'all' && m.itemId !== natureItemFilter) return false;
+      const b = batchById.get(m.batchId);
+      const routing = b ? getBatchRouting(b) : '';
+      if (reportRoutingFilter !== 'all' && routing !== reportRoutingFilter) return false;
+      if (reportShiftFilter !== 'all' && (m.shift?.trim() || '') !== reportShiftFilter) return false;
+      if (reportActorFilter !== 'all' && (m.performedByName?.trim() || '') !== reportActorFilter) return false;
+      if (!matchesDateRange(m.createdAt, reportDateFrom, reportDateTo)) return false;
+      if (natFilterKey && normalizeArLabelKey(m.itemNature?.trim() || 'غير محدد') !== natFilterKey) return false;
+      if (grdFilterKey && normalizeArLabelKey(m.grade?.trim() || 'بدون درجة') !== grdFilterKey) return false;
+      if (reportQuery.trim()) {
+        const it = itemById.get(m.itemId);
+        return matchesSmartSearch(reportQuery, [
+          m.batchCode,
+          routing,
+          it?.name,
+          it?.sku,
+          b?.supplier,
+          getMovementLocation(m, batchById),
+          m.itemNature,
+          m.grade,
+          m.workOrderCode,
+          m.lineName,
+          m.shift,
+          m.referenceNo,
+          m.performedByName,
+        ]);
+      }
+      return true;
+    });
+  }, [
+    state.movements,
+    batchById,
+    itemById,
+    locationFilter,
+    natureItemFilter,
+    reportRoutingFilter,
+    reportShiftFilter,
+    reportActorFilter,
+    reportDateFrom,
+    reportDateTo,
+    natureTypeFilter,
+    natureGradeFilter,
+    reportQuery,
+  ]);
+
+  // Filtered batches obeying location, item, routing, date, query, and movement-level filters
   const locationBatches = useMemo(() => {
-    if (locationFilter === 'all') return state.batches;
-    const ids = new Set<string>();
-    for (const b of state.batches) {
-      if ((b.warehouseLocation?.trim() || 'غير محدد') === locationFilter) ids.add(b.id);
-    }
-    for (const mv of state.movements) {
-      if (getMovementLocation(mv, batchById) === locationFilter) ids.add(mv.batchId);
-    }
-    return state.batches.filter((b) => ids.has(b.id));
-  }, [state.batches, state.movements, batchById, locationFilter]);
+    const matchedMoveBatchIds = new Set(scopedMovements.map((m) => m.batchId));
+    const hasMoveOnlyFilters =
+      natureTypeFilter !== 'all' ||
+      natureGradeFilter !== 'all' ||
+      reportShiftFilter !== 'all' ||
+      reportActorFilter !== 'all';
+
+    return state.batches.filter((b) => {
+      if (natureItemFilter !== 'all' && b.itemId !== natureItemFilter) return false;
+      const routing = getBatchRouting(b);
+      if (reportRoutingFilter !== 'all' && routing !== reportRoutingFilter) return false;
+
+      if (locationFilter !== 'all') {
+        const batchMatchesLoc = (b.warehouseLocation?.trim() || 'غير محدد') === locationFilter;
+        const moveMatchesLoc = state.movements.some(
+          (mv) => mv.batchId === b.id && getMovementLocation(mv, batchById) === locationFilter
+        );
+        if (!batchMatchesLoc && !moveMatchesLoc) return false;
+      }
+
+      if (hasMoveOnlyFilters) {
+        if (!matchedMoveBatchIds.has(b.id)) return false;
+      } else {
+        if ((reportDateFrom || reportDateTo) && !matchesDateRange(b.createdAt, reportDateFrom, reportDateTo) && !matchedMoveBatchIds.has(b.id)) {
+          return false;
+        }
+        if (reportQuery.trim()) {
+          const it = itemById.get(b.itemId);
+          const batchMatchesQuery = matchesSmartSearch(reportQuery, [
+            b.batchCode,
+            routing,
+            b.supplier,
+            b.warehouseLocation,
+            it?.name,
+            it?.sku,
+          ]);
+          if (!batchMatchesQuery && !matchedMoveBatchIds.has(b.id)) return false;
+        }
+      }
+      return true;
+    });
+  }, [
+    state.batches,
+    state.movements,
+    batchById,
+    itemById,
+    scopedMovements,
+    locationFilter,
+    natureItemFilter,
+    reportRoutingFilter,
+    natureTypeFilter,
+    natureGradeFilter,
+    reportShiftFilter,
+    reportActorFilter,
+    reportDateFrom,
+    reportDateTo,
+    reportQuery,
+  ]);
+
+  const scopedState = useMemo<AppDatabaseState>(
+    () => ({
+      ...state,
+      batches: locationBatches,
+      movements: scopedMovements,
+    }),
+    [state, locationBatches, scopedMovements]
+  );
 
   const locationSummary = useMemo(() => {
-    const all = getLocationAnalytics(state);
+    const all = getLocationAnalytics(scopedState);
     if (locationFilter === 'all') return all;
     return all.filter((l) => l.location === locationFilter);
-  }, [state, locationFilter]);
+  }, [scopedState, locationFilter]);
 
   const itemSummary = useMemo(() => {
     return state.items
@@ -148,8 +383,8 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
           .join(' | ');
         return { item, count: batches.length, rec, mfg, pkg, rem, loss, yieldPct, totalValue, routingBreakdown };
       })
-      .filter((r) => locationFilter === 'all' || r.count > 0);
-  }, [state, locationBatches, locationFilter]);
+      .filter((r) => !hasAnyReportFilter || r.count > 0);
+  }, [state, locationBatches, hasAnyReportFilter]);
 
   const totals = useMemo(() => {
     const count = itemSummary.reduce((s, r) => s + r.count, 0);
@@ -179,38 +414,26 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
 
   const receivingMovements = useMemo(
     () =>
-      state.movements
-        .filter(
-          (m) =>
-            m.stage === 'receiving' &&
-            (locationFilter === 'all' || getMovementLocation(m, batchById) === locationFilter)
-        )
+      scopedMovements
+        .filter((m) => m.stage === 'receiving')
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
-    [state.movements, batchById, locationFilter]
+    [scopedMovements]
   );
 
   const manufacturingMovements = useMemo(
     () =>
-      state.movements
-        .filter(
-          (m) =>
-            m.stage === 'manufacturing' &&
-            (locationFilter === 'all' || getMovementLocation(m, batchById) === locationFilter)
-        )
+      scopedMovements
+        .filter((m) => m.stage === 'manufacturing')
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
-    [state.movements, batchById, locationFilter]
+    [scopedMovements]
   );
 
   const packagingMovements = useMemo(
     () =>
-      state.movements
-        .filter(
-          (m) =>
-            m.stage === 'packaging' &&
-            (locationFilter === 'all' || getMovementLocation(m, batchById) === locationFilter)
-        )
+      scopedMovements
+        .filter((m) => m.stage === 'packaging')
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
-    [state.movements, batchById, locationFilter]
+    [scopedMovements]
   );
 
   const mfgGradeBreakdown = useMemo(() => {
@@ -239,14 +462,14 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
 
   const itemNatureSummary = useMemo(
     () =>
-      getItemNatureAnalytics(state, {
+      getItemNatureAnalytics(scopedState, {
         itemId: natureItemFilter,
         itemNature: natureTypeFilter,
         grade: natureGradeFilter,
         locationFilter,
         splitByGrade: natureGroupByGrade,
       }),
-    [state, natureItemFilter, natureTypeFilter, natureGradeFilter, locationFilter, natureGroupByGrade]
+    [scopedState, natureItemFilter, natureTypeFilter, natureGradeFilter, locationFilter, natureGroupByGrade]
   );
 
   const itemNatureTotals = useMemo(() => {
@@ -256,22 +479,13 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     return { manufactured, packaged, remaining, combos: itemNatureSummary.length };
   }, [itemNatureSummary]);
 
-  const natureFilteredMovements = useMemo(() => {
-    const natFilterKey = natureTypeFilter !== 'all' ? normalizeArLabelKey(natureTypeFilter) : null;
-    const grdFilterKey = natureGradeFilter !== 'all' ? normalizeArLabelKey(natureGradeFilter) : null;
-    return state.movements
-      .filter((m) => {
-        if (m.stage !== 'manufacturing' && m.stage !== 'packaging') return false;
-        if (locationFilter !== 'all' && getMovementLocation(m, batchById) !== locationFilter) return false;
-        if (natureItemFilter !== 'all' && m.itemId !== natureItemFilter) return false;
-        const nat = m.itemNature?.trim() || 'غير محدد';
-        const grd = m.grade?.trim() || 'بدون درجة';
-        if (natFilterKey && normalizeArLabelKey(nat) !== natFilterKey) return false;
-        if (grdFilterKey && normalizeArLabelKey(grd) !== grdFilterKey) return false;
-        return true;
-      })
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [state.movements, batchById, locationFilter, natureItemFilter, natureTypeFilter, natureGradeFilter]);
+  const natureFilteredMovements = useMemo(
+    () =>
+      scopedMovements
+        .filter((m) => m.stage === 'manufacturing' || m.stage === 'packaging')
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
+    [scopedMovements]
+  );
 
   const riskBatches = useMemo(() => {
     return locationBatches
@@ -298,11 +512,28 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
       );
     }
 
+    const auditActiveCount =
+      (auditQuery.trim() ? 1 : 0) +
+      (auditActionFilter !== 'all' ? 1 : 0) +
+      (auditActorFilter !== 'all' ? 1 : 0) +
+      (auditEntityFilter !== 'all' ? 1 : 0) +
+      (auditDateFrom || auditDateTo ? 1 : 0);
+
+    const resetAuditFilters = () => {
+      setAuditQuery('');
+      setAuditActionFilter('all');
+      setAuditActorFilter('all');
+      setAuditEntityFilter('all');
+      setAuditDatePreset('all');
+      setAuditDateFrom('');
+      setAuditDateTo('');
+    };
+
     const exportAudit = () => {
       exportCsvWithBom(
         'tracking-audit-log.csv',
         ['الوقت', 'المستخدم', 'الدور', 'العملية', 'المرجع', 'التفاصيل'],
-        state.auditLogs.map((a) => [
+        filteredAuditLogs.map((a) => [
           a.createdAt,
           a.actorName,
           ROLE_META[a.actorRole].label,
@@ -314,7 +545,7 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
     };
 
     return (
-      <div className="space-y-6">
+      <div className="space-y-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
@@ -336,14 +567,80 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
           )}
         </div>
 
+        <SmartFilterBar
+          query={auditQuery}
+          onQueryChange={setAuditQuery}
+          searchPlaceholder="بحث ذكي بالعملية أو المستخدم أو المرجع أو التفاصيل..."
+          primaryControls={
+            <>
+              <select
+                aria-label="تصفية حسب نوع العملية"
+                value={auditActionFilter}
+                onChange={(e) => setAuditActionFilter(e.target.value)}
+                className="min-h-[40px] max-w-[220px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="all">كل العمليات ({auditActions.length})</option>
+                {auditActions.map((act) => (
+                  <option key={act} value={act}>
+                    {act}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="تصفية حسب المستخدم"
+                value={auditActorFilter}
+                onChange={(e) => setAuditActorFilter(e.target.value)}
+                className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="all">كل المستخدمين ({auditActors.length})</option>
+                {auditActors.map((actor) => (
+                  <option key={actor} value={actor}>
+                    {actor}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="تصفية حسب نوع السجل"
+                value={auditEntityFilter}
+                onChange={(e) => setAuditEntityFilter(e.target.value)}
+                className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="all">كل الأنواع</option>
+                <option value="batch">باتشات</option>
+                <option value="movement">حركات مراحل</option>
+                <option value="item">أصناف</option>
+                <option value="work_order">أوامر شغل</option>
+                <option value="issue">بلاغات</option>
+                <option value="user">مستخدمون</option>
+                <option value="permission">صلاحيات</option>
+              </select>
+            </>
+          }
+          showDateRange
+          dateLabel="تاريخ العملية"
+          datePreset={auditDatePreset}
+          onDatePresetChange={setAuditDatePreset}
+          dateFrom={auditDateFrom}
+          dateTo={auditDateTo}
+          onDateFromChange={setAuditDateFrom}
+          onDateToChange={setAuditDateTo}
+          activeCount={auditActiveCount}
+          onReset={resetAuditFilters}
+          totalCount={state.auditLogs.length}
+          filteredCount={filteredAuditLogs.length}
+          countLabel="حدث"
+        />
+
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          {state.auditLogs.length === 0 ? (
+          {filteredAuditLogs.length === 0 ? (
             <p className="p-12 text-center text-sm text-slate-500">
-              لا توجد عمليات مسجلة في سجل التدقيق حتى الآن.
+              {state.auditLogs.length === 0
+                ? 'لا توجد عمليات مسجلة في سجل التدقيق حتى الآن.'
+                : 'لا توجد سجلات مطابقة للفلاتر الحالية.'}
             </p>
           ) : (
             <ul className="divide-y divide-slate-100 dark:divide-slate-800">
-              {state.auditLogs.map((log) => (
+              {filteredAuditLogs.map((log) => (
                 <li key={log.id} className="px-5 py-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -690,6 +987,157 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
         ))}
       </div>
 
+      {/* Unified Smart Filter Bar across all report tabs */}
+      <SmartFilterBar
+        query={reportQuery}
+        onQueryChange={setReportQuery}
+        searchPlaceholder="بحث ذكي بباتش أو صنف أو طبيعة أو درجة أو أمر شغل أو مورد أو خط..."
+        primaryControls={
+          <>
+            <select
+              aria-label="تصفية التقارير حسب الصنف"
+              value={natureItemFilter}
+              onChange={(e) => setNatureItemFilter(e.target.value)}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="all">كل الأصناف ({state.items.length})</option>
+              {state.items.map((it) => (
+                <option key={it.id} value={it.id}>
+                  {it.name} ({it.sku})
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="تصفية التقارير حسب التوجيه"
+              value={reportRoutingFilter}
+              onChange={(e) => setReportRoutingFilter(e.target.value)}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="all">كل التوجيهات</option>
+              {uniqueRoutings.map((rt) => (
+                <option key={rt} value={rt}>
+                  {rt}
+                </option>
+              ))}
+            </select>
+          </>
+        }
+        advancedControls={
+          <>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">طبيعة الصنف</label>
+              <select
+                value={natureTypeFilter}
+                onChange={(e) => setNatureTypeFilter(e.target.value)}
+                className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="all">كل الطبائع ({usedNatureOptions.length})</option>
+                {usedNatureOptions.map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">الدرجة</label>
+              <select
+                value={natureGradeFilter}
+                onChange={(e) => setNatureGradeFilter(e.target.value)}
+                className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="all">كل الدرجات ({usedGradeOptions.length})</option>
+                {usedGradeOptions.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">الوردية</label>
+              <select
+                value={reportShiftFilter}
+                onChange={(e) => setReportShiftFilter(e.target.value)}
+                className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="all">كل الورديات</option>
+                {uniqueShifts.map((sh) => (
+                  <option key={sh} value={sh}>
+                    {sh}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-500">المسؤول</label>
+              <select
+                value={reportActorFilter}
+                onChange={(e) => setReportActorFilter(e.target.value)}
+                className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="all">كل المسؤولين</option>
+                {uniqueActors.map((ac) => (
+                  <option key={ac} value={ac}>
+                    {ac}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </>
+        }
+        showDateRange
+        dateLabel="فترة التقرير"
+        datePreset={reportDatePreset}
+        onDatePresetChange={setReportDatePreset}
+        dateFrom={reportDateFrom}
+        dateTo={reportDateTo}
+        onDateFromChange={setReportDateFrom}
+        onDateToChange={setReportDateTo}
+        activeCount={reportActiveCount}
+        advancedActiveCount={reportAdvancedActiveCount}
+        onReset={resetReportFilters}
+        totalCount={
+          activeTab === 'consolidated'
+            ? state.items.length
+            : activeTab === 'locations'
+            ? uniqueLocations.length
+            : activeTab === 'receiving'
+            ? state.movements.filter((m) => m.stage === 'receiving').length
+            : activeTab === 'manufacturing'
+            ? state.movements.filter((m) => m.stage === 'manufacturing').length
+            : activeTab === 'packaging'
+            ? state.movements.filter((m) => m.stage === 'packaging').length
+            : activeTab === 'nature'
+            ? state.movements.filter((m) => m.stage === 'manufacturing' || m.stage === 'packaging').length
+            : state.batches.length
+        }
+        filteredCount={
+          activeTab === 'consolidated'
+            ? itemSummary.length
+            : activeTab === 'locations'
+            ? locationSummary.length
+            : activeTab === 'receiving'
+            ? receivingMovements.length
+            : activeTab === 'manufacturing'
+            ? manufacturingMovements.length
+            : activeTab === 'packaging'
+            ? packagingMovements.length
+            : activeTab === 'nature'
+            ? natureFilteredMovements.length
+            : riskBatches.length
+        }
+        countLabel={
+          activeTab === 'consolidated'
+            ? 'صنف'
+            : activeTab === 'locations'
+            ? 'موقع'
+            : activeTab === 'routing'
+            ? 'باتش مراقَب'
+            : 'حركة'
+        }
+      />
+
       {/* TAB 1: CONSOLIDATED REPORT */}
       {activeTab === 'consolidated' && (
         <div className="space-y-6">
@@ -817,93 +1265,35 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
       {/* TAB 1A: ITEM BY NATURE REPORT */}
       {activeTab === 'nature' && (
         <div className="space-y-5">
-          {/* Filters */}
-          <div className="no-print flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-            <div className="min-w-[170px] flex-1 sm:flex-none">
-              <label className="mb-1 block text-[11px] font-medium text-slate-500">تصفية حسب الصنف</label>
-              <select
-                value={natureItemFilter}
-                onChange={(e) => setNatureItemFilter(e.target.value)}
-                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              >
-                <option value="all">كل الأصناف ({state.items.length})</option>
-                {state.items.map((it) => (
-                  <option key={it.id} value={it.id}>
-                    {it.name} ({it.sku})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="min-w-[160px] flex-1 sm:flex-none">
-              <label className="mb-1 block text-[11px] font-medium text-slate-500">طبيعة الصنف</label>
-              <select
-                value={natureTypeFilter}
-                onChange={(e) => setNatureTypeFilter(e.target.value)}
-                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              >
-                <option value="all">كل الطبائع ({usedNatureOptions.length})</option>
-                {usedNatureOptions.map((n) => (
-                  <option key={n} value={n}>
-                    {n}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="min-w-[160px] flex-1 sm:flex-none">
-              <label className="mb-1 block text-[11px] font-medium text-slate-500">الدرجة</label>
-              <select
-                value={natureGradeFilter}
-                onChange={(e) => setNatureGradeFilter(e.target.value)}
-                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 focus:border-[#0F766E] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              >
-                <option value="all">كل الدرجات ({usedGradeOptions.length})</option>
-                {usedGradeOptions.map((g) => (
-                  <option key={g} value={g}>
-                    {g}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <span className="mb-1 block text-[11px] font-medium text-slate-500">طريقة التجميع</span>
-              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950">
-                <button
-                  type="button"
-                  onClick={() => setNatureGroupByGrade(true)}
-                  className={`min-h-[34px] rounded-md px-3 text-[11px] font-semibold transition-colors ${
-                    natureGroupByGrade
-                      ? 'bg-[#0F766E] text-white'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
-                  }`}
-                >
-                  دمج الطبيعة + الدرجة
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setNatureGroupByGrade(false)}
-                  className={`min-h-[34px] rounded-md px-3 text-[11px] font-semibold transition-colors ${
-                    !natureGroupByGrade
-                      ? 'bg-[#0F766E] text-white'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
-                  }`}
-                >
-                  حسب الطبيعة فقط
-                </button>
-              </div>
-            </div>
-            {(natureItemFilter !== 'all' || natureTypeFilter !== 'all' || natureGradeFilter !== 'all') && (
+          {/* Grouping Mode Toggle */}
+          <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+              طريقة تجميع الأرصدة في هذا التقرير (الفلاتر أعلاه مطبّقة بالكامل):
+            </span>
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950">
               <button
                 type="button"
-                onClick={() => {
-                  setNatureItemFilter('all');
-                  setNatureTypeFilter('all');
-                  setNatureGradeFilter('all');
-                }}
-                className="min-h-[40px] rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                onClick={() => setNatureGroupByGrade(true)}
+                className={`min-h-[34px] rounded-md px-3 text-[11px] font-semibold transition-colors ${
+                  natureGroupByGrade
+                    ? 'bg-[#0F766E] text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
               >
-                مسح التصفية
+                دمج الطبيعة + الدرجة
               </button>
-            )}
+              <button
+                type="button"
+                onClick={() => setNatureGroupByGrade(false)}
+                className={`min-h-[34px] rounded-md px-3 text-[11px] font-semibold transition-colors ${
+                  !natureGroupByGrade
+                    ? 'bg-[#0F766E] text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                }`}
+              >
+                حسب الطبيعة فقط
+              </button>
+            </div>
           </div>
 
           {/* KPI Strip */}

@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ClipboardList, Plus } from 'lucide-react';
 import type { AppDatabaseState, AppUser, WorkOrder, WorkOrderStatus } from '../types/domain';
-import { formatDateAr, formatNumber, hasPermission } from '../services/dataService';
+import { formatDateAr, formatNumber, getDaysUntil, hasPermission } from '../services/dataService';
 import { RoutingTag } from './RoutingTag';
 import { SearchableItemSelect } from './SearchableItemSelect';
+import { SmartFilterBar, matchesSmartSearch } from './SmartFilterBar';
 
 interface WorkOrdersViewProps {
   state: AppDatabaseState;
@@ -27,6 +28,10 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
 }) => {
   const canManage = hasPermission(currentUser, state.rolePermissions, 'manage_work_orders');
   const [showForm, setShowForm] = useState(false);
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | WorkOrderStatus>('all');
+  const [itemFilter, setItemFilter] = useState<string>('all');
+  const [dueFilter, setDueFilter] = useState<'all' | 'overdue' | 'due_7' | 'on_track'>('all');
   const [orderCode, setOrderCode] = useState('');
   const [itemId, setItemId] = useState(state.items[0]?.id || '');
   const [targetQty, setTargetQty] = useState('');
@@ -38,6 +43,46 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
   });
 
   const effectiveItemId = state.items.some((i) => i.id === itemId) ? itemId : state.items[0]?.id || '';
+
+  const filteredWorkOrders = useMemo(() => {
+    return state.workOrders.filter((wo) => {
+      if (statusFilter !== 'all' && wo.status !== statusFilter) return false;
+      if (itemFilter !== 'all' && wo.itemId !== itemFilter) return false;
+
+      if (dueFilter !== 'all') {
+        const days = getDaysUntil(wo.dueDate);
+        if (dueFilter === 'overdue' && (wo.status === 'completed' || days >= 0)) return false;
+        if (dueFilter === 'due_7' && (wo.status === 'completed' || days < 0 || days > 7)) return false;
+        if (dueFilter === 'on_track' && (wo.status !== 'completed' && days <= 7)) return false;
+      }
+
+      const item = state.items.find((i) => i.id === wo.itemId);
+      const linkedBatchCodes = state.movements
+        .filter((m) => m.stage === 'packaging' && m.workOrderCode?.toUpperCase() === wo.orderCode.toUpperCase())
+        .map((m) => m.batchCode);
+
+      return matchesSmartSearch(query, [
+        wo.orderCode,
+        wo.customerOrLine,
+        item?.name,
+        item?.sku,
+        ...linkedBatchCodes,
+      ]);
+    });
+  }, [state.workOrders, state.items, state.movements, query, statusFilter, itemFilter, dueFilter]);
+
+  const activeFilterCount =
+    (query.trim() ? 1 : 0) +
+    (statusFilter !== 'all' ? 1 : 0) +
+    (itemFilter !== 'all' ? 1 : 0) +
+    (dueFilter !== 'all' ? 1 : 0);
+
+  const resetFilters = () => {
+    setQuery('');
+    setStatusFilter('all');
+    setItemFilter('all');
+    setDueFilter('all');
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -159,12 +204,65 @@ export const WorkOrdersView: React.FC<WorkOrdersViewProps> = ({
         </form>
       )}
 
+      <SmartFilterBar
+        query={query}
+        onQueryChange={setQuery}
+        searchPlaceholder="بحث ذكي برقم أمر الشغل أو الصنف أو العميل أو باتش مرتبط..."
+        primaryControls={
+          <>
+            <select
+              aria-label="تصفية حسب الحالة"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as 'all' | WorkOrderStatus)}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="all">كل الحالات</option>
+              <option value="open">مفتوح</option>
+              <option value="in_progress">قيد التنفيذ</option>
+              <option value="paused">موقوف مؤقتاً</option>
+              <option value="completed">مكتمل</option>
+            </select>
+            <select
+              aria-label="تصفية حسب الصنف"
+              value={itemFilter}
+              onChange={(e) => setItemFilter(e.target.value)}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="all">كل الأصناف</option>
+              {state.items.map((it) => (
+                <option key={it.id} value={it.id}>
+                  {it.name}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="تصفية حسب حالة التسليم"
+              value={dueFilter}
+              onChange={(e) => setDueFilter(e.target.value as 'all' | 'overdue' | 'due_7' | 'on_track')}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="all">كل مواعيد التسليم</option>
+              <option value="overdue">متأخر عن الموعد</option>
+              <option value="due_7">مستحق خلال 7 أيام</option>
+              <option value="on_track">في المسار السليم / مكتمل</option>
+            </select>
+          </>
+        }
+        activeCount={activeFilterCount}
+        onReset={resetFilters}
+        totalCount={state.workOrders.length}
+        filteredCount={filteredWorkOrders.length}
+        countLabel="أمر شغل"
+      />
+
       <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
-        {state.workOrders.length === 0 ? (
+        {filteredWorkOrders.length === 0 ? (
           <p className="p-12 text-center text-sm text-slate-500">
-            لا توجد أوامر شغل مسجلة حتى الآن.
+            {state.workOrders.length === 0
+              ? 'لا توجد أوامر شغل مسجلة حتى الآن.'
+              : 'لا توجد أوامر شغل مطابقة للفلاتر الحالية.'}
           </p>
-        ) : state.workOrders.map((wo) => {
+        ) : filteredWorkOrders.map((wo) => {
           const item = state.items.find((i) => i.id === wo.itemId);
           const pct = Math.min(100, Math.round((wo.fulfilledQty / Math.max(1, wo.targetQty)) * 100));
           const linkedMovements = state.movements.filter(

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Plus, ShieldAlert } from 'lucide-react';
 import type {
   AppDatabaseState,
@@ -9,6 +9,12 @@ import type {
 } from '../types/domain';
 import { formatDateTimeAr, getBatchRouting, hasPermission } from '../services/dataService';
 import { RoutingTag } from './RoutingTag';
+import {
+  SmartFilterBar,
+  matchesDateRange,
+  matchesSmartSearch,
+  type DatePresetId,
+} from './SmartFilterBar';
 
 interface IssuesViewProps {
   state: AppDatabaseState;
@@ -40,6 +46,12 @@ export const IssuesView: React.FC<IssuesViewProps> = ({
 }) => {
   const canResolve = hasPermission(currentUser, state.rolePermissions, 'resolve_issues');
   const [filter, setFilter] = useState<'active' | 'resolved' | 'all'>('active');
+  const [query, setQuery] = useState('');
+  const [severityFilter, setSeverityFilter] = useState<'all' | IssueSeverity>('all');
+  const [linkFilter, setLinkFilter] = useState<'all' | 'linked' | 'general'>('all');
+  const [datePreset, setDatePreset] = useState<DatePresetId>('all');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [showNew, setShowNew] = useState(false);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [resolutionNote, setResolutionNote] = useState('');
@@ -50,11 +62,39 @@ export const IssuesView: React.FC<IssuesViewProps> = ({
   const [description, setDescription] = useState('');
   const [severity, setSeverity] = useState<IssueSeverity>('medium');
 
-  const visibleIssues = state.issues.filter((i) => {
-    if (filter === 'active') return i.status !== 'resolved';
-    if (filter === 'resolved') return i.status === 'resolved';
-    return true;
-  });
+  const visibleIssues = useMemo(() => {
+    return state.issues.filter((i) => {
+      if (filter === 'active' && i.status === 'resolved') return false;
+      if (filter === 'resolved' && i.status !== 'resolved') return false;
+      if (severityFilter !== 'all' && i.severity !== severityFilter) return false;
+      if (linkFilter === 'linked' && !i.batchId && !i.batchCode) return false;
+      if (linkFilter === 'general' && (i.batchId || i.batchCode)) return false;
+      if (!matchesDateRange(i.createdAt, dateFrom, dateTo)) return false;
+      return matchesSmartSearch(query, [
+        i.title,
+        i.description,
+        i.batchCode,
+        i.reportedByName,
+        i.resolvedByName,
+        i.resolutionNote,
+      ]);
+    });
+  }, [state.issues, filter, severityFilter, linkFilter, dateFrom, dateTo, query]);
+
+  const activeFilterCount =
+    (query.trim() ? 1 : 0) +
+    (severityFilter !== 'all' ? 1 : 0) +
+    (linkFilter !== 'all' ? 1 : 0) +
+    (dateFrom || dateTo ? 1 : 0);
+
+  const resetFilters = () => {
+    setQuery('');
+    setSeverityFilter('all');
+    setLinkFilter('all');
+    setDatePreset('all');
+    setDateFrom('');
+    setDateTo('');
+  };
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
@@ -175,6 +215,51 @@ export const IssuesView: React.FC<IssuesViewProps> = ({
         </form>
       )}
 
+      <SmartFilterBar
+        query={query}
+        onQueryChange={setQuery}
+        searchPlaceholder="بحث ذكي بعنوان البلاغ أو التفاصيل أو الباتش أو المبلّغ..."
+        primaryControls={
+          <>
+            <select
+              aria-label="تصفية حسب الأولوية"
+              value={severityFilter}
+              onChange={(e) => setSeverityFilter(e.target.value as 'all' | IssueSeverity)}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="all">كل الأولويات</option>
+              <option value="critical">حرج</option>
+              <option value="high">مرتفع</option>
+              <option value="medium">متوسط</option>
+              <option value="low">منخفض</option>
+            </select>
+            <select
+              aria-label="تصفية حسب الارتباط بالباتش"
+              value={linkFilter}
+              onChange={(e) => setLinkFilter(e.target.value as 'all' | 'linked' | 'general')}
+              className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="all">كل البلاغات</option>
+              <option value="linked">مرتبط بباتش</option>
+              <option value="general">بلاغ عام</option>
+            </select>
+          </>
+        }
+        showDateRange
+        dateLabel="تاريخ البلاغ"
+        datePreset={datePreset}
+        onDatePresetChange={setDatePreset}
+        dateFrom={dateFrom}
+        dateTo={dateTo}
+        onDateFromChange={setDateFrom}
+        onDateToChange={setDateTo}
+        activeCount={activeFilterCount}
+        onReset={resetFilters}
+        totalCount={state.issues.length}
+        filteredCount={visibleIssues.length}
+        countLabel="بلاغ"
+      />
+
       <div className="flex w-fit items-center gap-1 rounded-lg border border-slate-200 bg-slate-100/70 p-1 dark:border-slate-800 dark:bg-slate-900">
         {(
           [
@@ -200,7 +285,9 @@ export const IssuesView: React.FC<IssuesViewProps> = ({
 
       <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
         {visibleIssues.length === 0 ? (
-          <p className="p-10 text-center text-sm text-slate-500">لا توجد بلاغات في هذا العرض.</p>
+          <p className="p-10 text-center text-sm text-slate-500">
+            {state.issues.length === 0 ? 'لا توجد بلاغات مسجلة حتى الآن.' : 'لا توجد بلاغات مطابقة للفلاتر الحالية.'}
+          </p>
         ) : (
           visibleIssues.map((issue) => (
             <div key={issue.id} className="p-5">

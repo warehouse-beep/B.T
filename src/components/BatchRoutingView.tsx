@@ -26,6 +26,7 @@ import {
   type BatchQualitySpecsUpdate,
 } from '../services/dataService';
 import { RoutingTag } from './RoutingTag';
+import { matchesSmartSearch } from './SmartFilterBar';
 
 type ActionResult = { error?: string; message?: string };
 
@@ -124,7 +125,6 @@ export const BatchRoutingView: React.FC<BatchRoutingViewProps> = ({
   ]);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
     const minBrixNum = brixMin.trim() !== '' ? Number(brixMin) : null;
     const maxBrixNum = brixMax.trim() !== '' ? Number(brixMax) : null;
     const maxPestNum = maxPesticideCount.trim() !== '' ? Number(maxPesticideCount) : null;
@@ -167,17 +167,17 @@ export const BatchRoutingView: React.FC<BatchRoutingViewProps> = ({
         if (found && found.concentration > limitConcNum) return false;
       }
 
-      if (!q) return true;
       const item = state.items.find((i) => i.id === b.itemId);
-      return (
-        b.batchCode.toLowerCase().includes(q) ||
-        r.toLowerCase().includes(q) ||
-        (b.routingNote?.toLowerCase().includes(q) ?? false) ||
-        b.supplier.toLowerCase().includes(q) ||
-        pestList.some((p) => p.name.toLowerCase().includes(q)) ||
-        (item?.name.toLowerCase().includes(q) ?? false) ||
-        (item?.sku.toLowerCase().includes(q) ?? false)
-      );
+      return matchesSmartSearch(query, [
+        b.batchCode,
+        r,
+        b.routingNote,
+        b.supplier,
+        b.warehouseLocation,
+        ...pestList.map((p) => p.name),
+        item?.name,
+        item?.sku,
+      ]);
     });
   }, [
     state.batches,
