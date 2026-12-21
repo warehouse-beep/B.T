@@ -783,11 +783,14 @@ export default function App() {
     if (!currentUser) return { error: 'يرجى تسجيل الدخول.' };
     const mv = state.movements.find((m) => m.id === movementId);
     const batch = mv ? state.batches.find((b) => b.id === mv.batchId) : undefined;
+    const targetBatch = input.targetBatchId
+      ? state.batches.find((b) => b.id === input.targetBatchId)
+      : batch;
     const result = updateStageMovement(state, currentUser, movementId, input);
     if (result.error) return { error: result.error };
     if (isSupabaseConfigured && mv && batch) {
       return runAwaitedCloudMutation(
-        dbUpdateStageMovement(currentUser, mv, batch, state.workOrders, input)
+        dbUpdateStageMovement(currentUser, mv, batch, state.workOrders, input, targetBatch)
       );
     }
     setState(result.nextState);
@@ -1641,6 +1644,7 @@ export default function App() {
         item={state.items.find((i) => i.id === selectedBatch?.itemId)}
         movements={state.movements}
         allBatches={state.batches}
+        allItems={state.items}
         canHold={hasPermission(currentUser, state.rolePermissions, 'toggle_quality_hold')}
         canRoute={hasPermission(currentUser, state.rolePermissions, 'manage_batch_routing')}
         canEditMaxLimit={hasPermission(currentUser, state.rolePermissions, 'manage_batch_max_limit')}

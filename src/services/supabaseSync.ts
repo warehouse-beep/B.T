@@ -1517,10 +1517,14 @@ export async function dbUpdateStageMovement(
   mv: StageMovement,
   batch: BatchRecord,
   workOrders: WorkOrder[],
-  input: UpdateMovementInput
+  input: UpdateMovementInput,
+  targetBatch?: BatchRecord
 ): Promise<{ error?: string; message?: string }> {
   try {
     const client = requireClient();
+    const resolvedTarget = targetBatch && targetBatch.id !== batch.id ? targetBatch : batch;
+    const isMovingBatch = resolvedTarget.id !== batch.id;
+
     const cleanQty = Number(Number(input.quantity).toFixed(2));
     if (!Number.isFinite(cleanQty) || cleanQty <= 0) {
       return { error: 'يجب أن تكون الكمية أكبر من صفر.' };
@@ -1530,7 +1534,9 @@ export async function dbUpdateStageMovement(
     const cleanGrade = input.grade !== undefined ? input.grade.trim() || null : mv.grade || null;
     const cleanLocation =
       input.location !== undefined
-        ? input.location.trim() || batch.warehouseLocation
+        ? input.location.trim() || resolvedTarget.warehouseLocation
+        : isMovingBatch
+        ? resolvedTarget.warehouseLocation
         : mv.location || batch.warehouseLocation;
     const cleanWo =
       mv.stage === 'packaging'
@@ -1557,33 +1563,35 @@ export async function dbUpdateStageMovement(
       p_notes: cleanNotes,
       p_item_nature: cleanNature,
       p_operation_at: opDate.isChangedOrCustom ? opDate.iso : null,
+      p_target_batch_id: isMovingBatch ? resolvedTarget.id : null,
     });
     if (!rpcErr) {
-      return { message: `تم تعديل العملية للباتش ${batch.batchCode} وإعادة حساب الأرصدة في السحابة.` };
+      return {
+        message: isMovingBatch
+          ? `تم نقل العملية من الباتش ${batch.batchCode} إلى ${resolvedTarget.batchCode} وإعادة حساب أرصدة الباتشين في السحابة.`
+          : `تم تعديل العملية للباتش ${batch.batchCode} وإعادة حساب الأرصدة في السحابة.`,
+      };
     }
     if (!isMissingRpcError(rpcErr.message, rpcErr.code)) {
       return { error: mapSupabaseErrorAr(rpcErr.message) };
     }
 
     // Fallback with rollback safety when SQL RPC hasn't been deployed yet
-    const delta = Number((cleanQty - mv.quantity).toFixed(2));
-    const nextRec = mv.stage === 'receiving' ? Number((batch.receivedQty + delta).toFixed(2)) : batch.receivedQty;
-    const nextMfg =
-      mv.stage === 'manufacturing' ? Number((batch.manufacturedQty + delta).toFixed(2)) : batch.manufacturedQty;
-    const nextPkg = mv.stage === 'packaging' ? Number((batch.packagedQty + delta).toFixed(2)) : batch.packagedQty;
-
-    const nextStatus: BatchStatus =
-      batch.status === 'on_hold'
+    const computeNextStatus = (status: BatchStatus, mfg: number, pkg: number): BatchStatus =>
+      status === 'on_hold'
         ? 'on_hold'
-        : nextMfg > 0 && nextPkg >= nextMfg
+        : mfg > 0 && pkg >= mfg
         ? 'completed'
-        : nextPkg > 0
+        : pkg > 0
         ? 'packaging'
-        : nextMfg > 0
+        : mfg > 0
         ? 'manufacturing'
         : 'received';
 
+    const delta = Number((cleanQty - mv.quantity).toFixed(2));
     const mvUpdatePayload: Record<string, unknown> = {
+      batch_id: resolvedTarget.id,
+      item_id: resolvedTarget.itemId,
       quantity: cleanQty,
       grade: cleanGrade,
       location: cleanLocation,
@@ -1602,22 +1610,10 @@ export async function dbUpdateStageMovement(
       .eq('id', mv.id);
     if (mvErr) return { error: mapSupabaseErrorAr(mvErr.message) };
 
-    const now = new Date().toISOString();
-    const { error: batchErr } = await client
-      .from('batches')
-      .update({
-        received_qty: nextRec,
-        manufactured_qty: nextMfg,
-        packaged_qty: nextPkg,
-        status: nextStatus,
-        warehouse_location:
-          mv.stage === 'receiving' && cleanLocation ? cleanLocation : batch.warehouseLocation,
-        doc_version: (batch.docVersion ?? 1) + 1,
-        updated_at: now,
-      })
-      .eq('id', batch.id);
-    if (batchErr) {
+    const rollbackMovement = async () => {
       const rollbackPayload: Record<string, unknown> = {
+        batch_id: mv.batchId,
+        item_id: mv.itemId,
         quantity: mv.quantity,
         grade: mv.grade || null,
         location: mv.location || null,
@@ -1629,11 +1625,95 @@ export async function dbUpdateStageMovement(
       };
       if (cleanNature || mv.itemNature) rollbackPayload.item_nature = mv.itemNature || null;
       if (opDate.isChangedOrCustom) rollbackPayload.created_at = mv.createdAt;
-      await client
-        .from('stage_movements')
-        .update(rollbackPayload)
-        .eq('id', mv.id);
-      return { error: mapSupabaseErrorAr(batchErr.message) };
+      await client.from('stage_movements').update(rollbackPayload).eq('id', mv.id);
+    };
+
+    const now = new Date().toISOString();
+
+    if (!isMovingBatch) {
+      const nextRec = mv.stage === 'receiving' ? Number((batch.receivedQty + delta).toFixed(2)) : batch.receivedQty;
+      const nextMfg =
+        mv.stage === 'manufacturing' ? Number((batch.manufacturedQty + delta).toFixed(2)) : batch.manufacturedQty;
+      const nextPkg = mv.stage === 'packaging' ? Number((batch.packagedQty + delta).toFixed(2)) : batch.packagedQty;
+
+      const { error: batchErr } = await client
+        .from('batches')
+        .update({
+          received_qty: nextRec,
+          manufactured_qty: nextMfg,
+          packaged_qty: nextPkg,
+          status: computeNextStatus(batch.status, nextMfg, nextPkg),
+          warehouse_location:
+            mv.stage === 'receiving' && cleanLocation ? cleanLocation : batch.warehouseLocation,
+          doc_version: (batch.docVersion ?? 1) + 1,
+          updated_at: now,
+        })
+        .eq('id', batch.id);
+      if (batchErr) {
+        await rollbackMovement();
+        return { error: mapSupabaseErrorAr(batchErr.message) };
+      }
+    } else {
+      const srcNextRec =
+        mv.stage === 'receiving' ? Math.max(0, Number((batch.receivedQty - mv.quantity).toFixed(2))) : batch.receivedQty;
+      const srcNextMfg =
+        mv.stage === 'manufacturing'
+          ? Math.max(0, Number((batch.manufacturedQty - mv.quantity).toFixed(2)))
+          : batch.manufacturedQty;
+      const srcNextPkg =
+        mv.stage === 'packaging' ? Math.max(0, Number((batch.packagedQty - mv.quantity).toFixed(2))) : batch.packagedQty;
+
+      const { error: srcErr } = await client
+        .from('batches')
+        .update({
+          received_qty: srcNextRec,
+          manufactured_qty: srcNextMfg,
+          packaged_qty: srcNextPkg,
+          status: computeNextStatus(batch.status, srcNextMfg, srcNextPkg),
+          doc_version: (batch.docVersion ?? 1) + 1,
+          updated_at: now,
+        })
+        .eq('id', batch.id);
+      if (srcErr) {
+        await rollbackMovement();
+        return { error: mapSupabaseErrorAr(srcErr.message) };
+      }
+
+      const tgtNextRec =
+        mv.stage === 'receiving' ? Number((resolvedTarget.receivedQty + cleanQty).toFixed(2)) : resolvedTarget.receivedQty;
+      const tgtNextMfg =
+        mv.stage === 'manufacturing'
+          ? Number((resolvedTarget.manufacturedQty + cleanQty).toFixed(2))
+          : resolvedTarget.manufacturedQty;
+      const tgtNextPkg =
+        mv.stage === 'packaging' ? Number((resolvedTarget.packagedQty + cleanQty).toFixed(2)) : resolvedTarget.packagedQty;
+
+      const { error: tgtErr } = await client
+        .from('batches')
+        .update({
+          received_qty: tgtNextRec,
+          manufactured_qty: tgtNextMfg,
+          packaged_qty: tgtNextPkg,
+          status: computeNextStatus(resolvedTarget.status, tgtNextMfg, tgtNextPkg),
+          doc_version: (resolvedTarget.docVersion ?? 1) + 1,
+          updated_at: now,
+        })
+        .eq('id', resolvedTarget.id);
+      if (tgtErr) {
+        await client
+          .from('batches')
+          .update({
+            received_qty: batch.receivedQty,
+            manufactured_qty: batch.manufacturedQty,
+            packaged_qty: batch.packagedQty,
+            status: batch.status,
+            doc_version: batch.docVersion ?? 1,
+            updated_at: batch.updatedAt,
+          })
+          .eq('id', batch.id);
+        await rollbackMovement();
+        return { error: mapSupabaseErrorAr(tgtErr.message) };
+      }
     }
 
     if (mv.stage === 'packaging') {
@@ -1678,7 +1758,7 @@ export async function dbUpdateStageMovement(
           } else {
             await client.from('work_orders').insert({
               order_code: cleanWo,
-              item_id: batch.itemId,
+              item_id: resolvedTarget.itemId,
               target_qty: cleanQty,
               fulfilled_qty: cleanQty,
               customer_or_line: cleanLine || 'خط التعبئة المباشر',
@@ -1690,14 +1770,19 @@ export async function dbUpdateStageMovement(
       }
     }
 
+    const refCode = isMovingBatch ? `${batch.batchCode} → ${resolvedTarget.batchCode}` : batch.batchCode;
     await writeAuditSupabase(
       actor.id,
-      'تعديل عملية مسجلة',
+      isMovingBatch ? 'نقل وتعديل عملية بين باتشين' : 'تعديل عملية مسجلة',
       'movement',
-      batch.batchCode,
-      `تعديل الكمية من ${mv.quantity} إلى ${cleanQty}${cleanNature ? ` · الطبيعة: ${cleanNature}` : ''}${cleanGrade ? ` · الدرجة: ${cleanGrade}` : ''}`
+      refCode,
+      `${isMovingBatch ? `نقل الباتش: ${batch.batchCode} ← ${resolvedTarget.batchCode} · ` : ''}تعديل الكمية من ${mv.quantity} إلى ${cleanQty}${cleanNature ? ` · الطبيعة: ${cleanNature}` : ''}${cleanGrade ? ` · الدرجة: ${cleanGrade}` : ''}`
     );
-    return { message: `تم تعديل العملية للباتش ${batch.batchCode} وحفظها في السحابة.` };
+    return {
+      message: isMovingBatch
+        ? `تم نقل العملية من الباتش ${batch.batchCode} إلى ${resolvedTarget.batchCode} وحفظها في السحابة.`
+        : `تم تعديل العملية للباتش ${batch.batchCode} وحفظها في السحابة.`,
+    };
   } catch (err) {
     return { error: mapSupabaseErrorAr(err instanceof Error ? err.message : 'تعذر تعديل العملية.') };
   }

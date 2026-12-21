@@ -3277,5 +3277,455 @@ grant execute on function public.record_manufacturing_tx(uuid, numeric, text, te
 grant execute on function public.record_packaging_tx(uuid, text, numeric, text, text, text, text, text, text, timestamptz) to authenticated;
 grant execute on function public.update_stage_movement_tx(uuid, numeric, text, text, text, text, text, text, text, text, timestamptz) to authenticated;
 
+-- =============================================================================
+-- Section 21: نقل الباتش في العمليات المسجلة + فرض تسلسل المراحل الصارم
+-- =============================================================================
+-- تتيح هذه النسخة:
+-- 1) نقل أي عملية مسجلة (استلام / تصنيع / تعبئة) إلى باتش آخر صحيح (p_target_batch_id)
+--    بصلاحية edit_operations فقط (وليس edit_operation_date).
+-- 2) فرض قيود تسلسل المراحل في الاتجاهين على مستوى قاعدة البيانات (ذرياً داخل المعاملة):
+--    • الاستلام: لا يتجاوز الحد الأقصى للباتش، ولا يقل/يُنقل لأقل من المصنّع أو المعبأ.
+--    • التصنيع: يتطلب وجود استلام (received_qty > 0)، ولا يقل/يُنقل لأقل من المعبأ،
+--      ويحافظ على توازن (الطبيعة/الدرجة) بين التصنيع والتعبئة.
+--    • التعبئة: تتطلب وجود استلام وتصنيع (received_qty > 0 و manufactured_qty > 0)،
+--      ولا تتجاوز المصنّع، وتحافظ على توازن (الطبيعة/الدرجة).
+-- 3) تحديث أرصدة وحالة ونسخة الوثيقة (doc_version) للباتشين (المصدر والهدف) مع سجل تدقيق كامل.
 
+drop function if exists public.update_stage_movement_tx(uuid, numeric, text, text, text, text, text, text, text, text, timestamptz);
+drop function if exists public.update_stage_movement_tx(uuid, numeric, text, text, text, text, text, text, text, text, timestamptz, uuid);
 
+create or replace function public.update_stage_movement_tx(
+  p_movement_id uuid,
+  p_quantity numeric,
+  p_grade text default null,
+  p_location text default null,
+  p_work_order_code text default null,
+  p_line_name text default null,
+  p_shift text default null,
+  p_reference_no text default null,
+  p_notes text default null,
+  p_item_nature text default null,
+  p_operation_at timestamptz default null,
+  p_target_batch_id uuid default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_can_edit_ops boolean := public.has_app_permission('edit_operations');
+  v_can_edit_date boolean := public.has_app_permission('edit_operation_date');
+  v_mv public.stage_movements%rowtype;
+  v_source public.batches%rowtype;
+  v_target public.batches%rowtype;
+  v_lock_first uuid;
+  v_lock_second uuid;
+  v_target_id uuid;
+  v_is_moving boolean := false;
+  v_old_qty numeric;
+  v_new_qty numeric;
+  v_delta numeric;
+  v_src_new_rec numeric;
+  v_src_new_mfg numeric;
+  v_src_new_pkg numeric;
+  v_src_next_status text;
+  v_tgt_new_rec numeric;
+  v_tgt_new_mfg numeric;
+  v_tgt_new_pkg numeric;
+  v_tgt_next_status text;
+  v_clean_grade text := nullif(trim(coalesce(p_grade, '')), '');
+  v_clean_nature text := nullif(trim(coalesce(p_item_nature, '')), '');
+  v_clean_loc text := nullif(trim(coalesce(p_location, '')), '');
+  v_clean_line text := nullif(trim(coalesce(p_line_name, '')), '');
+  v_clean_shift text := nullif(trim(coalesce(p_shift, '')), '');
+  v_clean_ref text := nullif(trim(coalesce(p_reference_no, '')), '');
+  v_clean_notes text := nullif(trim(coalesce(p_notes, '')), '');
+  v_clean_wo text := nullif(upper(trim(coalesce(p_work_order_code, ''))), '');
+  v_old_wo text;
+  v_wo public.work_orders%rowtype;
+  v_next_fulfilled numeric;
+  v_date_changed boolean := false;
+  v_ops_changed boolean := false;
+  v_check_batch_id uuid;
+  v_check_batch_code text;
+  v_has_nature_mfg boolean;
+  v_has_grade_mfg boolean;
+  v_bad_nature text;
+  v_bad_grade text;
+  v_bad_pkg numeric;
+  v_bad_mfg numeric;
+  v_affected_batches uuid[];
+begin
+  if v_uid is null or (not v_can_edit_ops and not v_can_edit_date) then
+    raise exception 'ليس لديك صلاحية تعديل العمليات أو تاريخها.';
+  end if;
+  if p_quantity is null or p_quantity <= 0 then
+    raise exception 'يجب أن تكون الكمية أكبر من صفر.';
+  end if;
+
+  select * into v_mv from public.stage_movements where id = p_movement_id for update;
+  if not found then
+    raise exception 'العملية غير موجودة.';
+  end if;
+
+  v_target_id := coalesce(p_target_batch_id, v_mv.batch_id);
+  v_is_moving := (v_target_id <> v_mv.batch_id);
+
+  -- قفل الباتشين بترتيب ثابت للمعرفات لمنع حدوث deadlock عند النقل المتزامن
+  if v_is_moving then
+    if v_mv.batch_id < v_target_id then
+      v_lock_first := v_mv.batch_id;
+      v_lock_second := v_target_id;
+    else
+      v_lock_first := v_target_id;
+      v_lock_second := v_mv.batch_id;
+    end if;
+    perform 1 from public.batches where id = v_lock_first for update;
+    perform 1 from public.batches where id = v_lock_second for update;
+  end if;
+
+  select * into v_source from public.batches where id = v_mv.batch_id for update;
+  if not found then
+    raise exception 'الباتش المرتبط بالعملية غير موجود.';
+  end if;
+
+  if v_is_moving then
+    select * into v_target from public.batches where id = v_target_id for update;
+    if not found then
+      raise exception 'الباتش الهدف المختار غير موجود.';
+    end if;
+  else
+    v_target := v_source;
+  end if;
+
+  v_old_qty := v_mv.quantity;
+  v_new_qty := round(p_quantity::numeric, 2);
+  v_delta := round((v_new_qty - v_old_qty)::numeric, 2);
+  v_old_wo := nullif(upper(trim(coalesce(v_mv.work_order_code, ''))), '');
+
+  v_date_changed := p_operation_at is not null and p_operation_at <> v_mv.created_at;
+  if v_date_changed and not v_can_edit_date then
+    raise exception 'ليس لديك صلاحية تعديل تاريخ العملية.';
+  end if;
+
+  v_ops_changed :=
+    v_is_moving
+    or v_new_qty <> v_old_qty
+    or coalesce(v_clean_nature, '') <> coalesce(nullif(trim(coalesce(v_mv.item_nature, '')), ''), '')
+    or coalesce(v_clean_grade, '') <> coalesce(nullif(trim(coalesce(v_mv.grade, '')), ''), '')
+    or coalesce(v_clean_loc, coalesce(v_mv.location, '')) <> coalesce(v_mv.location, '')
+    or (v_mv.stage = 'packaging' and coalesce(v_clean_wo, '') <> coalesce(v_old_wo, ''))
+    or coalesce(v_clean_line, '') <> coalesce(nullif(trim(coalesce(v_mv.line_name, '')), ''), '')
+    or coalesce(v_clean_shift, '') <> coalesce(nullif(trim(coalesce(v_mv.shift, '')), ''), '')
+    or coalesce(v_clean_ref, '') <> coalesce(nullif(trim(coalesce(v_mv.reference_no, '')), ''), '')
+    or coalesce(v_clean_notes, '') <> coalesce(nullif(trim(coalesce(v_mv.notes, '')), ''), '');
+
+  if v_ops_changed and not v_can_edit_ops then
+    raise exception 'ليس لديك صلاحية تعديل بيانات العملية أو تغيير الباتش؛ يمكنك تعديل التاريخ فقط.';
+  end if;
+
+  if v_mv.stage = 'packaging' and v_clean_wo is null then
+    raise exception 'عملية التعبئة يجب أن تظل مرتبطة بأمر شغل.';
+  end if;
+
+  if not v_is_moving then
+    v_src_new_rec := v_source.received_qty;
+    v_src_new_mfg := v_source.manufactured_qty;
+    v_src_new_pkg := v_source.packaged_qty;
+
+    if v_mv.stage = 'receiving' then
+      v_src_new_rec := round((v_source.received_qty + v_delta)::numeric, 2);
+      if v_src_new_rec < 0 then
+        raise exception 'التعديل يؤدي إلى رصيد استلام سالب للباتش %.', v_source.batch_code;
+      end if;
+      if v_source.max_capacity_qty is not null and v_src_new_rec > v_source.max_capacity_qty then
+        raise exception 'الكمية المعدلة (%) تتجاوز الحد الأقصى للباتش (%).', v_src_new_rec, v_source.max_capacity_qty;
+      end if;
+      if v_src_new_rec < v_source.manufactured_qty then
+        raise exception 'لا يمكن تقليل الاستلام إلى % لأن هناك كمية مصنّعة (%) مسجلة بالفعل — عدّل مرحلة التصنيع أولاً.', v_src_new_rec, v_source.manufactured_qty;
+      end if;
+      if v_src_new_rec < v_source.packaged_qty then
+        raise exception 'لا يمكن تقليل الاستلام إلى % لأن هناك كمية معبأة (%) مسجلة بالفعل — عدّل المراحل اللاحقة أولاً.', v_src_new_rec, v_source.packaged_qty;
+      end if;
+    elsif v_mv.stage = 'manufacturing' then
+      if v_source.received_qty <= 0 then
+        raise exception 'لا يمكن تعديل مرحلة التصنيع لعدم وجود استلام مسجل على الباتش % — عدّل أو سجّل مرحلة الاستلام أولاً.', v_source.batch_code;
+      end if;
+      v_src_new_mfg := round((v_source.manufactured_qty + v_delta)::numeric, 2);
+      if v_src_new_mfg < 0 then
+        raise exception 'التعديل يؤدي إلى رصيد تصنيع سالب للباتش %.', v_source.batch_code;
+      end if;
+      if v_src_new_mfg < v_source.packaged_qty then
+        raise exception 'لا يمكن تقليل الكمية المصنعة إلى % لأقل من الكمية المعبأة بالفعل (%) — عدّل مرحلة التعبئة أولاً.', v_src_new_mfg, v_source.packaged_qty;
+      end if;
+    elsif v_mv.stage = 'packaging' then
+      if v_source.received_qty <= 0 or v_source.manufactured_qty <= 0 then
+        raise exception 'لا يمكن تعديل التعبئة لعدم اكتمال المراحل السابقة (الاستلام والتصنيع) للباتش % — عدّل المراحل السابقة أولاً.', v_source.batch_code;
+      end if;
+      v_src_new_pkg := round((v_source.packaged_qty + v_delta)::numeric, 2);
+      if v_src_new_pkg < 0 then
+        raise exception 'التعديل يؤدي إلى رصيد تعبئة سالب للباتش %.', v_source.batch_code;
+      end if;
+      if v_src_new_pkg > v_source.manufactured_qty then
+        raise exception 'الكمية المعبأة (%) تتجاوز إجمالي المصنّع (%) — عدّل مرحلة التصنيع أولاً.', v_src_new_pkg, v_source.manufactured_qty;
+      end if;
+    end if;
+
+    v_src_next_status := case
+      when v_source.status = 'on_hold' then 'on_hold'
+      when v_src_new_mfg > 0 and v_src_new_pkg >= v_src_new_mfg then 'completed'
+      when v_src_new_pkg > 0 then 'packaging'
+      when v_src_new_mfg > 0 then 'manufacturing'
+      else 'received'
+    end;
+    v_affected_batches := array[v_source.id];
+  else
+    -- نقل العملية من الباتش المصدر إلى الباتش الهدف
+    if v_target.status = 'on_hold' then
+      raise exception 'الباتش الهدف (%) موقوف للجودة ولا يمكن نقل العملية إليه حالياً.', v_target.batch_code;
+    end if;
+
+    v_src_new_rec := case when v_mv.stage = 'receiving' then round((v_source.received_qty - v_old_qty)::numeric, 2) else v_source.received_qty end;
+    v_src_new_mfg := case when v_mv.stage = 'manufacturing' then round((v_source.manufactured_qty - v_old_qty)::numeric, 2) else v_source.manufactured_qty end;
+    v_src_new_pkg := case when v_mv.stage = 'packaging' then round((v_source.packaged_qty - v_old_qty)::numeric, 2) else v_source.packaged_qty end;
+
+    if v_src_new_rec < 0 or v_src_new_mfg < 0 or v_src_new_pkg < 0 then
+      raise exception 'نقل العملية يؤدي إلى رصيد سالب في الباتش %.', v_source.batch_code;
+    end if;
+    if v_mv.stage = 'receiving' and v_src_new_rec < v_source.manufactured_qty then
+      raise exception 'لا يمكن نقل الاستلام من الباتش % لأن هناك كمية مصنّعة (%) مرتبطة به — عدّل أو انقل مرحلة التصنيع أولاً.', v_source.batch_code, v_source.manufactured_qty;
+    end if;
+    if v_mv.stage = 'receiving' and v_src_new_rec < v_source.packaged_qty then
+      raise exception 'لا يمكن نقل الاستلام من الباتش % لأن هناك كمية معبأة (%) مرتبطة به — عدّل المراحل اللاحقة أولاً.', v_source.batch_code, v_source.packaged_qty;
+    end if;
+    if v_mv.stage = 'manufacturing' and v_src_new_mfg < v_src_new_pkg then
+      raise exception 'لا يمكن نقل التصنيع من الباتش % لأن هناك كمية معبأة (%) مرتبطة به — عدّل أو انقل مرحلة التعبئة أولاً.', v_source.batch_code, v_src_new_pkg;
+    end if;
+
+    v_tgt_new_rec := case when v_mv.stage = 'receiving' then round((v_target.received_qty + v_new_qty)::numeric, 2) else v_target.received_qty end;
+    v_tgt_new_mfg := case when v_mv.stage = 'manufacturing' then round((v_target.manufactured_qty + v_new_qty)::numeric, 2) else v_target.manufactured_qty end;
+    v_tgt_new_pkg := case when v_mv.stage = 'packaging' then round((v_target.packaged_qty + v_new_qty)::numeric, 2) else v_target.packaged_qty end;
+
+    if v_mv.stage = 'receiving' and v_target.max_capacity_qty is not null and v_tgt_new_rec > v_target.max_capacity_qty then
+      raise exception 'نقل الكمية إلى الباتش % يجعل المستلم (%) يتجاوز الحد الأقصى للباتش (%).', v_target.batch_code, v_tgt_new_rec, v_target.max_capacity_qty;
+    end if;
+    if v_mv.stage = 'manufacturing' and v_target.received_qty <= 0 then
+      raise exception 'لا يمكن نقل التصنيع إلى الباتش % لأنه لم يُسجَّل له استلام بعد — عدّل أو سجّل مرحلة الاستلام أولاً.', v_target.batch_code;
+    end if;
+    if v_mv.stage = 'packaging' then
+      if v_target.received_qty <= 0 or v_target.manufactured_qty <= 0 then
+        raise exception 'لا يمكن نقل التعبئة إلى الباتش % لعدم اكتمال المراحل السابقة (الاستلام والتصنيع) — عدّل المراحل السابقة أولاً.', v_target.batch_code;
+      end if;
+      if v_tgt_new_pkg > v_tgt_new_mfg then
+        raise exception 'نقل التعبئة إلى الباتش % يجعل إجمالي المعبأ (%) يتجاوز المصنّع (%) — عدّل مرحلة التصنيع أولاً.', v_target.batch_code, v_tgt_new_pkg, v_tgt_new_mfg;
+      end if;
+    end if;
+
+    v_src_next_status := case
+      when v_source.status = 'on_hold' then 'on_hold'
+      when v_src_new_mfg > 0 and v_src_new_pkg >= v_src_new_mfg then 'completed'
+      when v_src_new_pkg > 0 then 'packaging'
+      when v_src_new_mfg > 0 then 'manufacturing'
+      else 'received'
+    end;
+    v_tgt_next_status := case
+      when v_target.status = 'on_hold' then 'on_hold'
+      when v_tgt_new_mfg > 0 and v_tgt_new_pkg >= v_tgt_new_mfg then 'completed'
+      when v_tgt_new_pkg > 0 then 'packaging'
+      when v_tgt_new_mfg > 0 then 'manufacturing'
+      else 'received'
+    end;
+    v_affected_batches := array[v_source.id, v_target.id];
+  end if;
+
+  update public.stage_movements
+  set batch_id = v_target.id,
+      item_id = v_target.item_id,
+      quantity = v_new_qty,
+      item_nature = v_clean_nature,
+      grade = v_clean_grade,
+      location = coalesce(v_clean_loc, case when v_is_moving then v_target.warehouse_location else location end),
+      work_order_code = case when v_mv.stage = 'packaging' then v_clean_wo else work_order_code end,
+      line_name = v_clean_line,
+      shift = v_clean_shift,
+      reference_no = v_clean_ref,
+      notes = v_clean_notes,
+      variance_qty = case
+        when v_mv.stage = 'manufacturing' then
+          case when v_is_moving then round((v_tgt_new_mfg - v_tgt_new_rec)::numeric, 2)
+               else round((v_src_new_mfg - v_src_new_rec)::numeric, 2) end
+        else variance_qty
+      end,
+      created_at = coalesce(p_operation_at, created_at)
+  where id = p_movement_id;
+
+  -- التحقق من توازن (طبيعة الصنف + الدرجة) أو (الدرجة) بعد تطبيق التعديل ذرياً
+  if v_ops_changed and v_mv.stage in ('manufacturing', 'packaging') then
+    foreach v_check_batch_id in array v_affected_batches loop
+      v_check_batch_code := case when v_check_batch_id = v_source.id then v_source.batch_code else v_target.batch_code end;
+
+      select exists (
+        select 1 from public.stage_movements
+        where batch_id = v_check_batch_id
+          and stage = 'manufacturing'
+          and nullif(trim(coalesce(item_nature, '')), '') is not null
+          and quantity > 0
+      ) into v_has_nature_mfg;
+
+      if v_has_nature_mfg then
+        select grp.nat, grp.grd, grp.pkg_qty, grp.mfg_qty
+          into v_bad_nature, v_bad_grade, v_bad_pkg, v_bad_mfg
+        from (
+          select
+            coalesce(nullif(trim(coalesce(item_nature, '')), ''), '') as nat,
+            coalesce(nullif(trim(coalesce(grade, '')), ''), '') as grd,
+            round(coalesce(sum(case when stage = 'manufacturing' then quantity else 0 end), 0)::numeric, 2) as mfg_qty,
+            round(coalesce(sum(case when stage = 'packaging' then quantity else 0 end), 0)::numeric, 2) as pkg_qty
+          from public.stage_movements
+          where batch_id = v_check_batch_id and stage in ('manufacturing', 'packaging')
+          group by 1, 2
+        ) grp
+        where grp.pkg_qty > grp.mfg_qty
+        limit 1;
+
+        if found then
+          raise exception 'الكمية المعبأة لـ(% · %) في الباتش % (%) تتجاوز المصنّع لها (%) — عدّل مرحلة التصنيع أو التعبئة أولاً.',
+            coalesce(nullif(v_bad_nature, ''), 'بدون طبيعة'),
+            coalesce(nullif(v_bad_grade, ''), 'بدون درجة'),
+            v_check_batch_code,
+            v_bad_pkg,
+            v_bad_mfg;
+        end if;
+      else
+        select exists (
+          select 1 from public.stage_movements
+          where batch_id = v_check_batch_id
+            and stage = 'manufacturing'
+            and nullif(trim(coalesce(grade, '')), '') is not null
+            and quantity > 0
+        ) into v_has_grade_mfg;
+
+        if v_has_grade_mfg then
+          select grp.grd, grp.pkg_qty, grp.mfg_qty
+            into v_bad_grade, v_bad_pkg, v_bad_mfg
+          from (
+            select
+              coalesce(nullif(trim(coalesce(grade, '')), ''), '') as grd,
+              round(coalesce(sum(case when stage = 'manufacturing' then quantity else 0 end), 0)::numeric, 2) as mfg_qty,
+              round(coalesce(sum(case when stage = 'packaging' then quantity else 0 end), 0)::numeric, 2) as pkg_qty
+            from public.stage_movements
+            where batch_id = v_check_batch_id and stage in ('manufacturing', 'packaging')
+            group by 1
+          ) grp
+          where grp.pkg_qty > grp.mfg_qty
+          limit 1;
+
+          if found then
+            raise exception 'الكمية المعبأة للدرجة (%) في الباتش % (%) تتجاوز المصنّع لها (%) — عدّل مرحلة التصنيع أو التعبئة أولاً.',
+              coalesce(nullif(v_bad_grade, ''), 'بدون درجة'),
+              v_check_batch_code,
+              v_bad_pkg,
+              v_bad_mfg;
+          end if;
+        end if;
+      end if;
+    end loop;
+  end if;
+
+  if v_ops_changed then
+    update public.batches
+    set received_qty = v_src_new_rec,
+        manufactured_qty = v_src_new_mfg,
+        packaged_qty = v_src_new_pkg,
+        warehouse_location = case when not v_is_moving and v_mv.stage = 'receiving' and v_clean_loc is not null then v_clean_loc else warehouse_location end,
+        status = v_src_next_status,
+        doc_version = coalesce(doc_version, 1) + 1,
+        updated_at = now()
+    where id = v_source.id;
+
+    if v_is_moving then
+      update public.batches
+      set received_qty = v_tgt_new_rec,
+          manufactured_qty = v_tgt_new_mfg,
+          packaged_qty = v_tgt_new_pkg,
+          warehouse_location = case when v_mv.stage = 'receiving' and v_clean_loc is not null then v_clean_loc else warehouse_location end,
+          status = v_tgt_next_status,
+          doc_version = coalesce(doc_version, 1) + 1,
+          updated_at = now()
+      where id = v_target.id;
+    end if;
+
+    if v_mv.stage = 'packaging' then
+      if v_old_wo is not null and v_clean_wo is not null and v_old_wo <> v_clean_wo then
+        select * into v_wo from public.work_orders where upper(order_code) = v_old_wo for update;
+        if found then
+          v_next_fulfilled := greatest(0, round((v_wo.fulfilled_qty - v_old_qty)::numeric, 2));
+          update public.work_orders
+          set fulfilled_qty = v_next_fulfilled,
+              status = case when v_next_fulfilled >= target_qty then 'completed' when v_next_fulfilled > 0 then 'in_progress' else 'open' end
+          where id = v_wo.id;
+        end if;
+
+        select * into v_wo from public.work_orders where upper(order_code) = v_clean_wo for update;
+        if found then
+          v_next_fulfilled := round((v_wo.fulfilled_qty + v_new_qty)::numeric, 2);
+          update public.work_orders
+          set fulfilled_qty = v_next_fulfilled,
+              status = case when v_next_fulfilled >= target_qty then 'completed' else 'in_progress' end
+          where id = v_wo.id;
+        else
+          insert into public.work_orders (
+            order_code, item_id, target_qty, fulfilled_qty, customer_or_line, due_date, status
+          ) values (
+            v_clean_wo,
+            v_target.item_id,
+            v_new_qty,
+            v_new_qty,
+            coalesce(v_clean_line, 'خط الإنتاج'),
+            current_date,
+            'in_progress'
+          );
+        end if;
+      elsif v_old_wo is not null and v_delta <> 0 then
+        select * into v_wo from public.work_orders where upper(order_code) = v_old_wo for update;
+        if found then
+          v_next_fulfilled := greatest(0, round((v_wo.fulfilled_qty + v_delta)::numeric, 2));
+          update public.work_orders
+          set fulfilled_qty = v_next_fulfilled,
+              status = case when v_next_fulfilled >= target_qty then 'completed' when v_next_fulfilled > 0 then 'in_progress' else 'open' end
+          where id = v_wo.id;
+        end if;
+      end if;
+    end if;
+  end if;
+
+  insert into public.audit_logs (actor_id, action, entity_type, entity_ref, details)
+  values (
+    v_uid,
+    case when v_is_moving then 'نقل وتعديل عملية بين باتشين' else 'تعديل عملية مسجلة' end,
+    'movement',
+    case when v_is_moving then format('%s ← %s', v_source.batch_code, v_target.batch_code) else v_source.batch_code end,
+    format('%s (%s): الكمية %s → %s · الطبيعة: %s · الدرجة: %s · الموقع: %s%s',
+      case when v_is_moving then format('نقل الباتش: %s ← %s', v_source.batch_code, v_target.batch_code) else 'تعديل' end,
+      v_mv.stage,
+      v_old_qty,
+      v_new_qty,
+      coalesce(v_clean_nature, '—'),
+      coalesce(v_clean_grade, '—'),
+      coalesce(v_clean_loc, case when v_is_moving then v_target.warehouse_location else v_mv.location end, '—'),
+      case when v_date_changed then format(' · التاريخ: %s → %s', to_char(v_mv.created_at, 'YYYY-MM-DD'), to_char(p_operation_at, 'YYYY-MM-DD')) else '' end
+    )
+  );
+
+  return jsonb_build_object(
+    'movement_id', p_movement_id,
+    'batch_id', v_target.id,
+    'source_batch_id', v_source.id,
+    'moved', v_is_moving
+  );
+end;
+$$;
+
+grant execute on function public.update_stage_movement_tx(uuid, numeric, text, text, text, text, text, text, text, text, timestamptz, uuid) to authenticated;

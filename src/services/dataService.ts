@@ -647,7 +647,7 @@ export function getBatchNatureBalances(
     });
 }
 
-function formatNatureGradeTag(itemNature?: string, grade?: string): string {
+export function formatNatureGradeTag(itemNature?: string, grade?: string): string {
   const n = itemNature?.trim();
   const g = grade?.trim();
   if (n && g) return ` (${n} · ${g})`;
@@ -817,6 +817,7 @@ export interface AddPackagingInput {
 
 export interface UpdateMovementInput {
   quantity: number;
+  targetBatchId?: string;
   itemNature?: string;
   grade?: string;
   location?: string;
@@ -1378,6 +1379,48 @@ export function updateItemName(
   };
 }
 
+export function checkNatureGradePackagingBalance(
+  movements: StageMovement[],
+  batchId: string,
+  unitLabel: string,
+  batchCode: string
+): string | null {
+  const natureBalances = getBatchNatureBalances(movements, batchId);
+  const hasNatureMfg = natureBalances.some((n) => n.itemNature && n.manufacturedQty > 0);
+  if (hasNatureMfg) {
+    for (const row of natureBalances) {
+      if (row.packagedQty > row.manufacturedQty) {
+        const tag = formatNatureGradeTag(row.itemNature || undefined, row.grade || undefined);
+        return `الكمية المعبأة لـ${tag} في الباتش ${batchCode} (${formatNumber(row.packagedQty)} ${unitLabel}) تتجاوز المصنّع لها (${formatNumber(row.manufacturedQty)} ${unitLabel}) — عدّل مرحلة التصنيع أو التعبئة أولاً.`;
+      }
+    }
+    return null;
+  }
+
+  const gradeBalances = getBatchGradeBalances(movements, batchId);
+  const hasGradedMfg = gradeBalances.some((g) => g.manufacturedQty > 0);
+  if (hasGradedMfg) {
+    for (const row of gradeBalances) {
+      if (row.packagedQty > row.manufacturedQty) {
+        return `الكمية المعبأة للدرجة (${row.grade}) في الباتش ${batchCode} (${formatNumber(row.packagedQty)} ${unitLabel}) تتجاوز المصنّع لها (${formatNumber(row.manufacturedQty)} ${unitLabel}) — عدّل مرحلة التصنيع أو التعبئة أولاً.`;
+      }
+    }
+  }
+  return null;
+}
+
+function deriveBatchStatusAfterEdit(
+  currentStatus: BatchRecord['status'],
+  nextMfg: number,
+  nextPkg: number
+): BatchRecord['status'] {
+  if (currentStatus === 'on_hold') return 'on_hold';
+  if (nextMfg > 0 && nextPkg >= nextMfg) return 'completed';
+  if (nextPkg > 0) return 'packaging';
+  if (nextMfg > 0) return 'manufacturing';
+  return 'received';
+}
+
 export function updateStageMovement(
   state: AppDatabaseState,
   actor: AppUser,
@@ -1392,11 +1435,22 @@ export function updateStageMovement(
   const oldMv = state.movements.find((m) => m.id === movementId);
   if (!oldMv) return { nextState: state, error: 'العملية المحددة غير موجودة.' };
 
-  const batch = state.batches.find((b) => b.id === oldMv.batchId);
-  if (!batch) return { nextState: state, error: 'الباتش المرتبط بهذه العملية غير موجود.' };
+  const sourceBatch = state.batches.find((b) => b.id === oldMv.batchId);
+  if (!sourceBatch) return { nextState: state, error: 'الباتش المرتبط بهذه العملية غير موجود.' };
 
-  const item = state.items.find((i) => i.id === batch.itemId);
-  const unitLabel = item?.unit || oldMv.unit || '';
+  const resolvedTargetBatchId = input.targetBatchId?.trim() || oldMv.batchId;
+  const isMovingBatch = resolvedTargetBatchId !== oldMv.batchId;
+  const targetBatch = isMovingBatch
+    ? state.batches.find((b) => b.id === resolvedTargetBatchId)
+    : sourceBatch;
+  if (!targetBatch) {
+    return { nextState: state, error: 'الباتش الهدف المختار غير موجود.' };
+  }
+
+  const sourceItem = state.items.find((i) => i.id === sourceBatch.itemId);
+  const targetItem = state.items.find((i) => i.id === targetBatch.itemId);
+  const srcUnit = sourceItem?.unit || oldMv.unit || '';
+  const tgtUnit = targetItem?.unit || oldMv.unit || '';
 
   const opDate = resolveOperationTimestamp(input.operationDate, oldMv.createdAt);
   if (opDate.error) {
@@ -1415,7 +1469,12 @@ export function updateStageMovement(
   const cleanNature =
     input.itemNature !== undefined ? input.itemNature.trim() || undefined : oldMv.itemNature;
   const cleanGrade = input.grade !== undefined ? input.grade.trim() || undefined : oldMv.grade;
-  const cleanLocation = input.location !== undefined ? input.location.trim() || batch.warehouseLocation : oldMv.location;
+  const cleanLocation =
+    input.location !== undefined
+      ? input.location.trim() || targetBatch.warehouseLocation
+      : isMovingBatch
+      ? targetBatch.warehouseLocation
+      : oldMv.location;
   const cleanLine = input.lineName !== undefined ? input.lineName.trim() || undefined : oldMv.lineName;
   const cleanShift = input.shift !== undefined ? input.shift : oldMv.shift;
   const cleanRef = input.referenceNo !== undefined ? input.referenceNo.trim() || undefined : oldMv.referenceNo;
@@ -1428,6 +1487,7 @@ export function updateStageMovement(
       : oldMv.workOrderCode;
 
   const hasOperationalChanges =
+    isMovingBatch ||
     cleanQty !== oldMv.quantity ||
     (cleanNature || '') !== (oldMv.itemNature || '') ||
     (cleanGrade || '') !== (oldMv.grade || '') ||
@@ -1439,117 +1499,20 @@ export function updateStageMovement(
     (cleanNotes || '') !== (oldMv.notes || '');
 
   if (hasOperationalChanges && !canEditOps) {
-    return { nextState: state, error: 'ليس لديك صلاحية تعديل بيانات العملية؛ يمكنك تعديل التاريخ فقط.' };
+    return { nextState: state, error: 'ليس لديك صلاحية تعديل بيانات العملية أو تغيير الباتش؛ يمكنك تعديل التاريخ فقط.' };
   }
 
   if (oldMv.stage === 'packaging' && !cleanWo) {
     return { nextState: state, error: 'يجب ربط عملية التعبئة برقم أمر الشغل.' };
   }
 
-  const nextRec =
-    oldMv.stage === 'receiving' ? Number((batch.receivedQty + delta).toFixed(2)) : batch.receivedQty;
-  const nextMfg =
-    oldMv.stage === 'manufacturing'
-      ? Number((batch.manufacturedQty + delta).toFixed(2))
-      : batch.manufacturedQty;
-  const nextPkg =
-    oldMv.stage === 'packaging' ? Number((batch.packagedQty + delta).toFixed(2)) : batch.packagedQty;
-
-  if (nextRec < 0 || nextMfg < 0 || nextPkg < 0) {
-    return { nextState: state, error: 'التعديل يؤدي إلى رصيد سالب للباتش.' };
-  }
-
-  if (oldMv.stage === 'receiving' && batch.maxCapacityQty !== undefined && nextRec > batch.maxCapacityQty) {
-    return {
-      nextState: state,
-      error: `إجمالي المستلم (${formatNumber(nextRec)} ${unitLabel}) يتجاوز الحد الأقصى للباتش (${formatNumber(batch.maxCapacityQty)} ${unitLabel}).`,
-    };
-  }
-
-  if (oldMv.stage === 'manufacturing' && nextMfg < nextPkg) {
-    return {
-      nextState: state,
-      error: `إجمالي التصنيع بعد التعديل (${formatNumber(nextMfg)} ${unitLabel}) أقل من الكمية المعبأة بالفعل (${formatNumber(nextPkg)} ${unitLabel}).`,
-    };
-  }
-
-  if (oldMv.stage === 'packaging') {
-    const cap = nextMfg > 0 ? nextMfg : nextRec;
-    if (nextPkg > cap) {
-      return {
-        nextState: state,
-        error: `إجمالي التعبئة بعد التعديل (${formatNumber(nextPkg)} ${unitLabel}) يتجاوز الرصيد المتاح (${formatNumber(cap)} ${unitLabel}).`,
-      };
-    }
-
-    // Check per-nature (+ grade) or per-grade packaging limit when tracked in manufacturing
-    const simulatedMovements = state.movements.map((m) =>
-      m.id === oldMv.id ? { ...m, quantity: cleanQty, itemNature: cleanNature, grade: cleanGrade } : m
-    );
-    const natureBalances = getBatchNatureBalances(simulatedMovements, batch.id);
-    const hasNatureMfg = natureBalances.some((n) => n.itemNature && n.manufacturedQty > 0);
-    if (cleanNature && hasNatureMfg) {
-      const matchedRows = natureBalances.filter(
-        (n) =>
-          n.itemNature.toLowerCase() === cleanNature.toLowerCase() &&
-          (!cleanGrade || n.grade.toLowerCase() === cleanGrade.toLowerCase())
-      );
-      const totalMfg = Number(matchedRows.reduce((s, r) => s + r.manufacturedQty, 0).toFixed(2));
-      const totalPkg = Number(matchedRows.reduce((s, r) => s + r.packagedQty, 0).toFixed(2));
-      if (totalPkg > totalMfg) {
-        return {
-          nextState: state,
-          error: `الكمية المعبأة لـ${formatNatureGradeTag(cleanNature, cleanGrade)} تتجاوز الرصيد المصنّع لها (${formatNumber(totalMfg)} ${unitLabel}).`,
-        };
-      }
-    } else if (cleanGrade) {
-      const gradeBalances = getBatchGradeBalances(simulatedMovements, batch.id);
-      const hasGradedMfg = gradeBalances.some((g) => g.manufacturedQty > 0);
-      if (hasGradedMfg) {
-        const gRow = gradeBalances.find((g) => g.grade === cleanGrade);
-        if (!gRow || gRow.packagedQty > gRow.manufacturedQty) {
-          return {
-            nextState: state,
-            error: `الكمية المعبأة للدرجة (${cleanGrade}) تتجاوز الرصيد المصنّع لها (${formatNumber(gRow?.manufacturedQty ?? 0)} ${unitLabel}).`,
-          };
-        }
-      }
-    }
-  }
-
   const now = new Date().toISOString();
-  const nextRemaining = computeBatchBalance({
-    receivedQty: nextRec,
-    manufacturedQty: nextMfg,
-    packagedQty: nextPkg,
-  });
-
-  const nextStatus: BatchRecord['status'] =
-    batch.status === 'on_hold'
-      ? 'on_hold'
-      : nextMfg > 0 && nextPkg >= nextMfg
-      ? 'completed'
-      : nextPkg > 0
-      ? 'packaging'
-      : nextMfg > 0
-      ? 'manufacturing'
-      : 'received';
-
-  const updatedBatch: BatchRecord = {
-    ...batch,
-    receivedQty: nextRec,
-    manufacturedQty: nextMfg,
-    packagedQty: nextPkg,
-    remainingQty: nextRemaining,
-    status: nextStatus,
-    warehouseLocation:
-      oldMv.stage === 'receiving' && cleanLocation ? cleanLocation : batch.warehouseLocation,
-    docVersion: (batch.docVersion ?? 1) + 1,
-    updatedAt: now,
-  };
-
   const updatedMovement: StageMovement = {
     ...oldMv,
+    batchId: targetBatch.id,
+    batchCode: targetBatch.batchCode,
+    itemId: targetBatch.itemId,
+    unit: tgtUnit || oldMv.unit,
     quantity: cleanQty,
     itemNature: cleanNature,
     grade: cleanGrade,
@@ -1560,11 +1523,247 @@ export function updateStageMovement(
     referenceNo: cleanRef,
     notes: cleanNotes,
     createdAt: opDate.iso,
-    varianceQty:
+  };
+
+  const simulatedMovements = state.movements.map((m) => (m.id === oldMv.id ? updatedMovement : m));
+  const nextBatchesMap = new Map<string, BatchRecord>();
+
+  if (!isMovingBatch) {
+    const nextRec =
+      oldMv.stage === 'receiving' ? Number((sourceBatch.receivedQty + delta).toFixed(2)) : sourceBatch.receivedQty;
+    const nextMfg =
+      oldMv.stage === 'manufacturing'
+        ? Number((sourceBatch.manufacturedQty + delta).toFixed(2))
+        : sourceBatch.manufacturedQty;
+    const nextPkg =
+      oldMv.stage === 'packaging' ? Number((sourceBatch.packagedQty + delta).toFixed(2)) : sourceBatch.packagedQty;
+
+    if (nextRec < 0 || nextMfg < 0 || nextPkg < 0) {
+      return { nextState: state, error: 'التعديل يؤدي إلى رصيد سالب للباتش.' };
+    }
+
+    if (oldMv.stage === 'receiving') {
+      if (sourceBatch.maxCapacityQty !== undefined && nextRec > sourceBatch.maxCapacityQty) {
+        return {
+          nextState: state,
+          error: `إجمالي المستلم (${formatNumber(nextRec)} ${srcUnit}) يتجاوز الحد الأقصى للباتش (${formatNumber(sourceBatch.maxCapacityQty)} ${srcUnit}).`,
+        };
+      }
+      if (nextRec < sourceBatch.manufacturedQty) {
+        return {
+          nextState: state,
+          error: `لا يمكن تقليل الاستلام إلى ${formatNumber(nextRec)} ${srcUnit} لأن هناك كمية مصنّعة (${formatNumber(sourceBatch.manufacturedQty)} ${srcUnit}) مسجلة بالفعل — عدّل مرحلة التصنيع أولاً.`,
+        };
+      }
+      if (nextRec < sourceBatch.packagedQty) {
+        return {
+          nextState: state,
+          error: `لا يمكن تقليل الاستلام إلى ${formatNumber(nextRec)} ${srcUnit} لأن هناك كمية معبأة (${formatNumber(sourceBatch.packagedQty)} ${srcUnit}) — عدّل المراحل اللاحقة أولاً.`,
+        };
+      }
+    }
+
+    if (oldMv.stage === 'manufacturing') {
+      if (sourceBatch.receivedQty <= 0) {
+        return {
+          nextState: state,
+          error: `لا يمكن تعديل مرحلة التصنيع لعدم وجود استلام مسجل على الباتش ${sourceBatch.batchCode} — عدّل أو سجّل مرحلة الاستلام أولاً.`,
+        };
+      }
+      if (nextMfg < nextPkg) {
+        return {
+          nextState: state,
+          error: `إجمالي التصنيع بعد التعديل (${formatNumber(nextMfg)} ${srcUnit}) أقل من الكمية المعبأة بالفعل (${formatNumber(nextPkg)} ${srcUnit}) — عدّل مرحلة التعبئة أولاً.`,
+        };
+      }
+      const comboErr = checkNatureGradePackagingBalance(
+        simulatedMovements,
+        sourceBatch.id,
+        srcUnit,
+        sourceBatch.batchCode
+      );
+      if (comboErr) return { nextState: state, error: comboErr };
+    }
+
+    if (oldMv.stage === 'packaging') {
+      if (sourceBatch.receivedQty <= 0 || sourceBatch.manufacturedQty <= 0) {
+        return {
+          nextState: state,
+          error: `لا يمكن تعديل التعبئة لعدم اكتمال المراحل السابقة (الاستلام والتصنيع) للباتش ${sourceBatch.batchCode} — عدّل المراحل السابقة أولاً.`,
+        };
+      }
+      if (nextPkg > nextMfg) {
+        return {
+          nextState: state,
+          error: `إجمالي التعبئة بعد التعديل (${formatNumber(nextPkg)} ${srcUnit}) يتجاوز الكمية المصنّعة (${formatNumber(nextMfg)} ${srcUnit}) — عدّل مرحلة التصنيع أولاً.`,
+        };
+      }
+      const comboErr = checkNatureGradePackagingBalance(
+        simulatedMovements,
+        sourceBatch.id,
+        srcUnit,
+        sourceBatch.batchCode
+      );
+      if (comboErr) return { nextState: state, error: comboErr };
+    }
+
+    updatedMovement.varianceQty =
       oldMv.stage === 'manufacturing'
         ? Number((nextMfg - nextRec).toFixed(2))
-        : oldMv.varianceQty,
-  };
+        : oldMv.varianceQty;
+
+    nextBatchesMap.set(sourceBatch.id, {
+      ...sourceBatch,
+      receivedQty: nextRec,
+      manufacturedQty: nextMfg,
+      packagedQty: nextPkg,
+      remainingQty: computeBatchBalance({
+        receivedQty: nextRec,
+        manufacturedQty: nextMfg,
+        packagedQty: nextPkg,
+      }),
+      status: deriveBatchStatusAfterEdit(sourceBatch.status, nextMfg, nextPkg),
+      warehouseLocation:
+        oldMv.stage === 'receiving' && cleanLocation ? cleanLocation : sourceBatch.warehouseLocation,
+      docVersion: (sourceBatch.docVersion ?? 1) + 1,
+      updatedAt: now,
+    });
+  } else {
+    // Transferring movement from sourceBatch -> targetBatch with strict stage-chain guards
+    if (targetBatch.status === 'on_hold') {
+      return {
+        nextState: state,
+        error: `الباتش الهدف (${targetBatch.batchCode}) موقوف للجودة ولا يمكن نقل العملية إليه حالياً.`,
+      };
+    }
+
+    const srcNextRec =
+      oldMv.stage === 'receiving'
+        ? Number((sourceBatch.receivedQty - oldMv.quantity).toFixed(2))
+        : sourceBatch.receivedQty;
+    const srcNextMfg =
+      oldMv.stage === 'manufacturing'
+        ? Number((sourceBatch.manufacturedQty - oldMv.quantity).toFixed(2))
+        : sourceBatch.manufacturedQty;
+    const srcNextPkg =
+      oldMv.stage === 'packaging'
+        ? Number((sourceBatch.packagedQty - oldMv.quantity).toFixed(2))
+        : sourceBatch.packagedQty;
+
+    if (srcNextRec < 0 || srcNextMfg < 0 || srcNextPkg < 0) {
+      return { nextState: state, error: `نقل العملية يؤدي إلى رصيد سالب في الباتش ${sourceBatch.batchCode}.` };
+    }
+
+    if (oldMv.stage === 'receiving' && srcNextRec < sourceBatch.manufacturedQty) {
+      return {
+        nextState: state,
+        error: `لا يمكن نقل الاستلام من الباتش ${sourceBatch.batchCode} لأن هناك كمية مصنّعة (${formatNumber(sourceBatch.manufacturedQty)} ${srcUnit}) مرتبطة به — عدّل أو انقل مرحلة التصنيع أولاً.`,
+      };
+    }
+    if (oldMv.stage === 'manufacturing' && srcNextMfg < srcNextPkg) {
+      return {
+        nextState: state,
+        error: `لا يمكن نقل التصنيع من الباتش ${sourceBatch.batchCode} لأن هناك كمية معبأة (${formatNumber(srcNextPkg)} ${srcUnit}) مرتبطة به — عدّل أو انقل مرحلة التعبئة أولاً.`,
+      };
+    }
+    if (oldMv.stage === 'manufacturing') {
+      const srcComboErr = checkNatureGradePackagingBalance(
+        simulatedMovements,
+        sourceBatch.id,
+        srcUnit,
+        sourceBatch.batchCode
+      );
+      if (srcComboErr) return { nextState: state, error: srcComboErr };
+    }
+
+    const tgtNextRec =
+      oldMv.stage === 'receiving'
+        ? Number((targetBatch.receivedQty + cleanQty).toFixed(2))
+        : targetBatch.receivedQty;
+    const tgtNextMfg =
+      oldMv.stage === 'manufacturing'
+        ? Number((targetBatch.manufacturedQty + cleanQty).toFixed(2))
+        : targetBatch.manufacturedQty;
+    const tgtNextPkg =
+      oldMv.stage === 'packaging'
+        ? Number((targetBatch.packagedQty + cleanQty).toFixed(2))
+        : targetBatch.packagedQty;
+
+    if (oldMv.stage === 'receiving') {
+      if (targetBatch.maxCapacityQty !== undefined && tgtNextRec > targetBatch.maxCapacityQty) {
+        return {
+          nextState: state,
+          error: `نقل هذه الكمية إلى الباتش ${targetBatch.batchCode} يجعل المستلم (${formatNumber(tgtNextRec)} ${tgtUnit}) يتجاوز الحد الأقصى للباتش (${formatNumber(targetBatch.maxCapacityQty)} ${tgtUnit}).`,
+        };
+      }
+    }
+
+    if (oldMv.stage === 'manufacturing') {
+      if (targetBatch.receivedQty <= 0) {
+        return {
+          nextState: state,
+          error: `لا يمكن نقل التصنيع إلى الباتش ${targetBatch.batchCode} لأنه لم يُسجَّل له استلام بعد — عدّل أو سجّل مرحلة الاستلام أولاً.`,
+        };
+      }
+    }
+
+    if (oldMv.stage === 'packaging') {
+      if (targetBatch.receivedQty <= 0 || targetBatch.manufacturedQty <= 0) {
+        return {
+          nextState: state,
+          error: `لا يمكن نقل التعبئة إلى الباتش ${targetBatch.batchCode} لعدم اكتمال المراحل السابقة (الاستلام والتصنيع) — عدّل المراحل السابقة أولاً.`,
+        };
+      }
+      if (tgtNextPkg > tgtNextMfg) {
+        return {
+          nextState: state,
+          error: `نقل التعبئة إلى الباتش ${targetBatch.batchCode} يجعل إجمالي المعبأ (${formatNumber(tgtNextPkg)} ${tgtUnit}) يتجاوز المصنّع (${formatNumber(tgtNextMfg)} ${tgtUnit}) — عدّل مرحلة التصنيع أولاً.`,
+        };
+      }
+      const tgtComboErr = checkNatureGradePackagingBalance(
+        simulatedMovements,
+        targetBatch.id,
+        tgtUnit,
+        targetBatch.batchCode
+      );
+      if (tgtComboErr) return { nextState: state, error: tgtComboErr };
+    }
+
+    updatedMovement.varianceQty =
+      oldMv.stage === 'manufacturing'
+        ? Number((tgtNextMfg - tgtNextRec).toFixed(2))
+        : oldMv.varianceQty;
+
+    nextBatchesMap.set(sourceBatch.id, {
+      ...sourceBatch,
+      receivedQty: srcNextRec,
+      manufacturedQty: srcNextMfg,
+      packagedQty: srcNextPkg,
+      remainingQty: computeBatchBalance({
+        receivedQty: srcNextRec,
+        manufacturedQty: srcNextMfg,
+        packagedQty: srcNextPkg,
+      }),
+      status: deriveBatchStatusAfterEdit(sourceBatch.status, srcNextMfg, srcNextPkg),
+      docVersion: (sourceBatch.docVersion ?? 1) + 1,
+      updatedAt: now,
+    });
+
+    nextBatchesMap.set(targetBatch.id, {
+      ...targetBatch,
+      receivedQty: tgtNextRec,
+      manufacturedQty: tgtNextMfg,
+      packagedQty: tgtNextPkg,
+      remainingQty: computeBatchBalance({
+        receivedQty: tgtNextRec,
+        manufacturedQty: tgtNextMfg,
+        packagedQty: tgtNextPkg,
+      }),
+      status: deriveBatchStatusAfterEdit(targetBatch.status, tgtNextMfg, tgtNextPkg),
+      docVersion: (targetBatch.docVersion ?? 1) + 1,
+      updatedAt: now,
+    });
+  }
 
   let updatedWorkOrders = state.workOrders;
   if (oldMv.stage === 'packaging') {
@@ -1623,7 +1822,7 @@ export function updateStageMovement(
           {
             id: createId('wo'),
             orderCode: newWoCode,
-            itemId: batch.itemId,
+            itemId: targetBatch.itemId,
             targetQty: cleanQty,
             fulfilledQty: cleanQty,
             customerOrLine: cleanLine || 'خط التعبئة المباشر',
@@ -1644,8 +1843,11 @@ export function updateStageMovement(
       ? 'تصنيع'
       : 'تعبئة';
   const changes: string[] = [];
+  if (isMovingBatch) {
+    changes.push(`نقل الباتش: ${sourceBatch.batchCode} ← ${targetBatch.batchCode}`);
+  }
   if (cleanQty !== oldMv.quantity) {
-    changes.push(`الكمية: ${formatNumber(oldMv.quantity)} ← ${formatNumber(cleanQty)} ${unitLabel}`);
+    changes.push(`الكمية: ${formatNumber(oldMv.quantity)} ← ${formatNumber(cleanQty)} ${tgtUnit}`);
   }
   if ((cleanNature || '') !== (oldMv.itemNature || '')) {
     changes.push(`الطبيعة: ${oldMv.itemNature || 'بدون'} ← ${cleanNature || 'بدون'}`);
@@ -1673,24 +1875,27 @@ export function updateStageMovement(
     changes.push('تعديل الملاحظات');
   }
 
+  const refCode = isMovingBatch
+    ? `${sourceBatch.batchCode} → ${targetBatch.batchCode}`
+    : sourceBatch.batchCode;
   const details =
     changes.length > 0
-      ? `تعديل عملية ${stageAr} للباتش ${batch.batchCode}: ${changes.join(' · ')}.`
-      : `تحديث بيانات عملية ${stageAr} للباتش ${batch.batchCode}.`;
+      ? `تعديل عملية ${stageAr} (${refCode}): ${changes.join(' · ')}.`
+      : `تحديث بيانات عملية ${stageAr} للباتش ${sourceBatch.batchCode}.`;
 
   return {
     nextState: {
       ...state,
-      batches: state.batches.map((b) => (b.id === batch.id ? updatedBatch : b)),
-      movements: sortMovementsDesc(
-        state.movements.map((m) => (m.id === oldMv.id ? updatedMovement : m))
-      ),
+      batches: state.batches.map((b) => nextBatchesMap.get(b.id) ?? b),
+      movements: sortMovementsDesc(simulatedMovements),
       workOrders: updatedWorkOrders,
-      auditLogs: appendAudit(state, actor, 'تعديل عملية مسجلة', 'movement', batch.batchCode, details),
+      auditLogs: appendAudit(state, actor, isMovingBatch ? 'نقل وتعديل عملية بين باتشين' : 'تعديل عملية مسجلة', 'movement', refCode, details),
     },
-    message: hasOperationalChanges
-      ? `تم تعديل عملية الـ${stageAr} للباتش ${batch.batchCode} وإعادة حساب الأرصدة بنجاح.`
-      : `تم تحديث تاريخ عملية الـ${stageAr} للباتش ${batch.batchCode} بنجاح.`,
+    message: isMovingBatch
+      ? `تم نقل عملية الـ${stageAr} من الباتش ${sourceBatch.batchCode} إلى ${targetBatch.batchCode} وإعادة حساب أرصدة الباتشين بنجاح.`
+      : hasOperationalChanges
+      ? `تم تعديل عملية الـ${stageAr} للباتش ${sourceBatch.batchCode} وإعادة حساب الأرصدة بنجاح.`
+      : `تم تحديث تاريخ عملية الـ${stageAr} للباتش ${sourceBatch.batchCode} بنجاح.`,
   };
 }
 

@@ -1754,6 +1754,9 @@ export const StageFormsView: React.FC<StageFormProps> = ({
       {canOpenEditModal && onEditMovement && (
         <EditMovementModal
           movement={editingMovement}
+          batches={state.batches}
+          items={state.items}
+          movements={state.movements}
           locations={uniqueLocations}
           grades={uniqueGrades}
           itemNatures={uniqueNatures}

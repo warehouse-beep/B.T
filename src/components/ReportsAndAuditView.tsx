@@ -1424,6 +1424,9 @@ export const ReportsAndAuditView: React.FC<ReportsViewProps> = ({
       {canOpenEditModal && onEditMovement && (
         <EditMovementModal
           movement={editingMovement}
+          batches={state.batches}
+          items={state.items}
+          movements={state.movements}
           locations={uniqueLocations}
           grades={uniqueGrades}
           itemNatures={uniqueNatures}

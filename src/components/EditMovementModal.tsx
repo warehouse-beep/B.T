@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Pencil, X } from 'lucide-react';
-import type { StageMovement } from '../types/domain';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, ArrowLeftRight, Check, CheckCircle2, Pencil, X } from 'lucide-react';
+import type { BatchRecord, ItemCatalog, StageMovement } from '../types/domain';
 import {
   DEFAULT_GRADE_SUGGESTIONS,
   DEFAULT_ITEM_NATURE_SUGGESTIONS,
+  checkNatureGradePackagingBalance,
   formatDateTimeAr,
   formatNumber,
   toLocalDateInputValue,
@@ -17,6 +18,9 @@ interface ActionResult {
 
 interface EditMovementModalProps {
   movement: StageMovement | null;
+  batches?: BatchRecord[];
+  items?: ItemCatalog[];
+  movements?: StageMovement[];
   locations: string[];
   grades: string[];
   itemNatures?: string[];
@@ -34,6 +38,9 @@ const STAGE_LABEL_AR: Record<StageMovement['stage'], string> = {
 
 export const EditMovementModal: React.FC<EditMovementModalProps> = ({
   movement,
+  batches = [],
+  items = [],
+  movements = [],
   locations,
   grades,
   itemNatures = [],
@@ -42,6 +49,7 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
   onClose,
   onSave,
 }) => {
+  const [targetBatchId, setTargetBatchId] = useState('');
   const [quantity, setQuantity] = useState('');
   const [operationDate, setOperationDate] = useState('');
   const [itemNature, setItemNature] = useState('');
@@ -57,6 +65,7 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
 
   useEffect(() => {
     if (!movement) return;
+    setTargetBatchId(movement.batchId);
     setQuantity(String(movement.quantity));
     setOperationDate(toLocalDateInputValue(movement.createdAt));
     setItemNature(movement.itemNature || '');
@@ -71,17 +80,226 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
     setSubmitting(false);
   }, [movement]);
 
+  const itemsById = useMemo(() => {
+    const map = new Map<string, ItemCatalog>();
+    for (const item of items) map.set(item.id, item);
+    return map;
+  }, [items]);
+
+  const sourceBatch = useMemo(() => {
+    if (!movement) return undefined;
+    return batches.find((b) => b.id === movement.batchId);
+  }, [batches, movement]);
+
+  const selectedTargetBatch = useMemo(() => {
+    if (!movement) return undefined;
+    const id = targetBatchId || movement.batchId;
+    return batches.find((b) => b.id === id) || sourceBatch;
+  }, [batches, movement, sourceBatch, targetBatchId]);
+
+  const chainCheck = useMemo(() => {
+    if (!movement || !sourceBatch) {
+      return {
+        isMoving: false,
+        itemMismatch: false,
+        blockingError: null as string | null,
+        sourceAfter: null as null | { rec: number; mfg: number; pkg: number; unit: string },
+        targetAfter: null as null | { rec: number; mfg: number; pkg: number; unit: string },
+      };
+    }
+
+    const effectiveTarget = selectedTargetBatch || sourceBatch;
+    const isMoving = canEditFields && effectiveTarget.id !== sourceBatch.id;
+    const srcUnit = itemsById.get(sourceBatch.itemId)?.unit || movement.unit || '';
+    const tgtUnit = itemsById.get(effectiveTarget.itemId)?.unit || movement.unit || '';
+    const itemMismatch = isMoving && effectiveTarget.itemId !== sourceBatch.itemId;
+
+    const parsedQty = Number(quantity);
+    const validQty = Number.isFinite(parsedQty) && parsedQty > 0 ? Number(parsedQty.toFixed(2)) : movement.quantity;
+    const delta = Number((validQty - movement.quantity).toFixed(2));
+
+    if (!canEditFields) {
+      return {
+        isMoving: false,
+        itemMismatch: false,
+        blockingError: null,
+        sourceAfter: {
+          rec: sourceBatch.receivedQty,
+          mfg: sourceBatch.manufacturedQty,
+          pkg: sourceBatch.packagedQty,
+          unit: srcUnit,
+        },
+        targetAfter: null,
+      };
+    }
+
+    const simulatedMv: StageMovement = {
+      ...movement,
+      batchId: effectiveTarget.id,
+      batchCode: effectiveTarget.batchCode,
+      itemId: effectiveTarget.itemId,
+      quantity: validQty,
+      itemNature: itemNature.trim() || undefined,
+      grade: grade.trim() || undefined,
+    };
+    const simulatedMovements =
+      movements.length > 0 ? movements.map((m) => (m.id === movement.id ? simulatedMv : m)) : [];
+
+    if (!isMoving) {
+      const nextRec =
+        movement.stage === 'receiving'
+          ? Number((sourceBatch.receivedQty + delta).toFixed(2))
+          : sourceBatch.receivedQty;
+      const nextMfg =
+        movement.stage === 'manufacturing'
+          ? Number((sourceBatch.manufacturedQty + delta).toFixed(2))
+          : sourceBatch.manufacturedQty;
+      const nextPkg =
+        movement.stage === 'packaging'
+          ? Number((sourceBatch.packagedQty + delta).toFixed(2))
+          : sourceBatch.packagedQty;
+
+      let blockingError: string | null = null;
+      if (nextRec < 0 || nextMfg < 0 || nextPkg < 0) {
+        blockingError = 'التعديل يؤدي إلى رصيد سالب للباتش.';
+      } else if (movement.stage === 'receiving') {
+        if (sourceBatch.maxCapacityQty !== undefined && nextRec > sourceBatch.maxCapacityQty) {
+          blockingError = `إجمالي المستلم (${formatNumber(nextRec)} ${srcUnit}) يتجاوز الحد الأقصى للباتش (${formatNumber(sourceBatch.maxCapacityQty)} ${srcUnit}).`;
+        } else if (nextRec < sourceBatch.manufacturedQty) {
+          blockingError = `لا يمكن تقليل الاستلام إلى ${formatNumber(nextRec)} ${srcUnit} لأن هناك كمية مصنّعة (${formatNumber(sourceBatch.manufacturedQty)} ${srcUnit}) — عدّل مرحلة التصنيع أولاً.`;
+        } else if (nextRec < sourceBatch.packagedQty) {
+          blockingError = `لا يمكن تقليل الاستلام إلى ${formatNumber(nextRec)} ${srcUnit} لأن هناك كمية معبأة (${formatNumber(sourceBatch.packagedQty)} ${srcUnit}) — عدّل المراحل اللاحقة أولاً.`;
+        }
+      } else if (movement.stage === 'manufacturing') {
+        if (sourceBatch.receivedQty <= 0) {
+          blockingError = `لا يمكن تعديل التصنيع لعدم وجود استلام مسجل على الباتش ${sourceBatch.batchCode} — سجّل أو عدّل الاستلام أولاً.`;
+        } else if (nextMfg < nextPkg) {
+          blockingError = `إجمالي التصنيع بعد التعديل (${formatNumber(nextMfg)} ${srcUnit}) أقل من الكمية المعبأة بالفعل (${formatNumber(nextPkg)} ${srcUnit}) — عدّل مرحلة التعبئة أولاً.`;
+        } else if (simulatedMovements.length > 0) {
+          blockingError = checkNatureGradePackagingBalance(simulatedMovements, sourceBatch.id, srcUnit, sourceBatch.batchCode);
+        }
+      } else if (movement.stage === 'packaging') {
+        if (sourceBatch.receivedQty <= 0 || sourceBatch.manufacturedQty <= 0) {
+          blockingError = `لا يمكن تعديل التعبئة لعدم اكتمال المراحل السابقة (الاستلام والتصنيع) للباتش ${sourceBatch.batchCode} — عدّل المراحل السابقة أولاً.`;
+        } else if (nextPkg > nextMfg) {
+          blockingError = `إجمالي التعبئة بعد التعديل (${formatNumber(nextPkg)} ${srcUnit}) يتجاوز المصنّع (${formatNumber(nextMfg)} ${srcUnit}) — عدّل مرحلة التصنيع أولاً.`;
+        } else if (simulatedMovements.length > 0) {
+          blockingError = checkNatureGradePackagingBalance(simulatedMovements, sourceBatch.id, srcUnit, sourceBatch.batchCode);
+        }
+      }
+
+      return {
+        isMoving: false,
+        itemMismatch: false,
+        blockingError,
+        sourceAfter: { rec: nextRec, mfg: nextMfg, pkg: nextPkg, unit: srcUnit },
+        targetAfter: null,
+      };
+    }
+
+    const srcAfterRec =
+      movement.stage === 'receiving'
+        ? Number((sourceBatch.receivedQty - movement.quantity).toFixed(2))
+        : sourceBatch.receivedQty;
+    const srcAfterMfg =
+      movement.stage === 'manufacturing'
+        ? Number((sourceBatch.manufacturedQty - movement.quantity).toFixed(2))
+        : sourceBatch.manufacturedQty;
+    const srcAfterPkg =
+      movement.stage === 'packaging'
+        ? Number((sourceBatch.packagedQty - movement.quantity).toFixed(2))
+        : sourceBatch.packagedQty;
+
+    const tgtAfterRec =
+      movement.stage === 'receiving'
+        ? Number((effectiveTarget.receivedQty + validQty).toFixed(2))
+        : effectiveTarget.receivedQty;
+    const tgtAfterMfg =
+      movement.stage === 'manufacturing'
+        ? Number((effectiveTarget.manufacturedQty + validQty).toFixed(2))
+        : effectiveTarget.manufacturedQty;
+    const tgtAfterPkg =
+      movement.stage === 'packaging'
+        ? Number((effectiveTarget.packagedQty + validQty).toFixed(2))
+        : effectiveTarget.packagedQty;
+
+    let blockingError: string | null = null;
+    if (effectiveTarget.status === 'on_hold') {
+      blockingError = `الباتش الهدف (${effectiveTarget.batchCode}) موقوف للجودة ولا يمكن نقل العملية إليه.`;
+    } else if (srcAfterRec < 0 || srcAfterMfg < 0 || srcAfterPkg < 0) {
+      blockingError = `نقل العملية يؤدي إلى رصيد سالب في الباتش ${sourceBatch.batchCode}.`;
+    } else if (movement.stage === 'receiving' && srcAfterRec < sourceBatch.manufacturedQty) {
+      blockingError = `لا يمكن نقل الاستلام من الباتش ${sourceBatch.batchCode} لأن هناك كمية مصنّعة (${formatNumber(sourceBatch.manufacturedQty)} ${srcUnit}) مرتبطة به — عدّل أو انقل مرحلة التصنيع أولاً.`;
+    } else if (movement.stage === 'receiving' && srcAfterRec < sourceBatch.packagedQty) {
+      blockingError = `لا يمكن نقل الاستلام من الباتش ${sourceBatch.batchCode} لأن هناك كمية معبأة (${formatNumber(sourceBatch.packagedQty)} ${srcUnit}) — عدّل المراحل اللاحقة أولاً.`;
+    } else if (movement.stage === 'manufacturing' && srcAfterMfg < srcAfterPkg) {
+      blockingError = `لا يمكن نقل التصنيع من الباتش ${sourceBatch.batchCode} لأن هناك كمية معبأة (${formatNumber(srcAfterPkg)} ${srcUnit}) مرتبطة به — عدّل أو انقل مرحلة التعبئة أولاً.`;
+    } else if (movement.stage === 'receiving' && effectiveTarget.maxCapacityQty !== undefined && tgtAfterRec > effectiveTarget.maxCapacityQty) {
+      blockingError = `نقل الكمية إلى الباتش ${effectiveTarget.batchCode} يجعل المستلم (${formatNumber(tgtAfterRec)} ${tgtUnit}) يتجاوز الحد الأقصى للباتش (${formatNumber(effectiveTarget.maxCapacityQty)} ${tgtUnit}).`;
+    } else if (movement.stage === 'manufacturing' && effectiveTarget.receivedQty <= 0) {
+      blockingError = `لا يمكن نقل التصنيع إلى الباتش ${effectiveTarget.batchCode} لأنه لم يُسجَّل له استلام بعد — عدّل أو سجّل مرحلة الاستلام أولاً.`;
+    } else if (movement.stage === 'packaging' && (effectiveTarget.receivedQty <= 0 || effectiveTarget.manufacturedQty <= 0)) {
+      blockingError = `لا يمكن نقل التعبئة إلى الباتش ${effectiveTarget.batchCode} لعدم اكتمال المراحل السابقة (الاستلام والتصنيع) — عدّل المراحل السابقة أولاً.`;
+    } else if (movement.stage === 'packaging' && tgtAfterPkg > tgtAfterMfg) {
+      blockingError = `نقل التعبئة إلى الباتش ${effectiveTarget.batchCode} يجعل المعبأ (${formatNumber(tgtAfterPkg)} ${tgtUnit}) يتجاوز المصنّع (${formatNumber(tgtAfterMfg)} ${tgtUnit}) — عدّل مرحلة التصنيع أولاً.`;
+    } else if (simulatedMovements.length > 0 && movement.stage === 'manufacturing') {
+      blockingError = checkNatureGradePackagingBalance(simulatedMovements, sourceBatch.id, srcUnit, sourceBatch.batchCode);
+    } else if (simulatedMovements.length > 0 && movement.stage === 'packaging') {
+      blockingError = checkNatureGradePackagingBalance(simulatedMovements, effectiveTarget.id, tgtUnit, effectiveTarget.batchCode);
+    }
+
+    return {
+      isMoving: true,
+      itemMismatch,
+      blockingError,
+      sourceAfter: { rec: srcAfterRec, mfg: srcAfterMfg, pkg: srcAfterPkg, unit: srcUnit },
+      targetAfter: { rec: tgtAfterRec, mfg: tgtAfterMfg, pkg: tgtAfterPkg, unit: tgtUnit },
+    };
+  }, [
+    canEditFields,
+    grade,
+    itemNature,
+    itemsById,
+    movement,
+    movements,
+    quantity,
+    selectedTargetBatch,
+    sourceBatch,
+  ]);
+
   if (!movement) return null;
 
   const gradeOptions = Array.from(new Set([...DEFAULT_GRADE_SUGGESTIONS, ...grades]));
   const natureOptions = Array.from(new Set([...DEFAULT_ITEM_NATURE_SUGGESTIONS, ...itemNatures]));
   const showNatureField = movement.stage !== 'receiving' || Boolean(movement.itemNature);
 
+  const sortedBatches = [...batches].sort((a, b) => a.batchCode.localeCompare(b.batchCode, 'en'));
+
+  const getBatchOptionState = (b: BatchRecord): { disabled: boolean; note: string } => {
+    if (b.id === movement.batchId) {
+      return { disabled: false, note: 'الحالي' };
+    }
+    if (b.status === 'on_hold') {
+      return { disabled: true, note: 'موقوف للجودة' };
+    }
+    if (movement.stage === 'manufacturing' && b.receivedQty <= 0) {
+      return { disabled: true, note: 'بدون استلام' };
+    }
+    if (movement.stage === 'packaging' && (b.receivedQty <= 0 || b.manufacturedQty <= 0)) {
+      return { disabled: true, note: 'بدون تصنيع/استلام' };
+    }
+    return { disabled: false, note: '' };
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const numQty = Number(quantity);
     if (!Number.isFinite(numQty) || numQty <= 0) {
       setError('يجب إدخال كمية أكبر من صفر.');
+      return;
+    }
+    if (chainCheck.blockingError) {
+      setError(chainCheck.blockingError);
       return;
     }
     if (movement.stage === 'packaging' && !workOrderCode.trim()) {
@@ -97,6 +315,7 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
     try {
       const res = await onSave(movement.id, {
         quantity: canEditFields ? numQty : movement.quantity,
+        targetBatchId: canEditFields ? targetBatchId || movement.batchId : undefined,
         itemNature: canEditFields
           ? showNatureField
             ? itemNature.trim()
@@ -135,6 +354,9 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
     }
   };
 
+  const sourceItemName = sourceBatch ? itemsById.get(sourceBatch.itemId)?.name : undefined;
+  const targetItemName = selectedTargetBatch ? itemsById.get(selectedTargetBatch.itemId)?.name : undefined;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
@@ -143,8 +365,8 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="w-full max-w-lg overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+      <div className="max-h-[92vh] w-full max-w-xl overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white px-5 py-3.5 dark:border-slate-800 dark:bg-slate-900">
           <div className="min-w-0">
             <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
               <Pencil className="h-4 w-4 text-[#0F766E] dark:text-teal-400" />
@@ -174,18 +396,102 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4 p-5">
-          {error && (
+          {(error || chainCheck.blockingError) && (
             <div
               role="alert"
-              className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+              className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
             >
-              {error}
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{error || chainCheck.blockingError}</span>
             </div>
           )}
 
           {!canEditFields && canEditDate && (
             <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] font-medium text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
-              صلاحيتك الحالية تسمح بتعديل <strong>تاريخ العملية</strong> فقط؛ بقية البيانات للعرض.
+              صلاحيتك الحالية تسمح بتعديل <strong>تاريخ العملية</strong> فقط؛ بقية البيانات ونقل الباتش للعرض.
+            </div>
+          )}
+
+          {sortedBatches.length > 0 && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/50">
+              <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <ArrowLeftRight className="h-3.5 w-3.5 text-[#0F766E] dark:text-teal-400" />
+                <span>الباتش المرتبط بالعملية</span>
+              </label>
+              <select
+                disabled={!canEditFields}
+                value={targetBatchId || movement.batchId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setTargetBatchId(nextId);
+                  setError('');
+                  const nextBatch = batches.find((b) => b.id === nextId);
+                  if (
+                    nextBatch &&
+                    sourceBatch &&
+                    nextId !== movement.batchId &&
+                    (!location.trim() || location.trim() === sourceBatch.warehouseLocation)
+                  ) {
+                    setLocation(nextBatch.warehouseLocation);
+                  }
+                }}
+                className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 focus:border-[#0F766E] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:disabled:bg-slate-800/70 dark:disabled:text-slate-400"
+              >
+                {sortedBatches.map((b) => {
+                  const itemObj = itemsById.get(b.itemId);
+                  const stateInfo = getBatchOptionState(b);
+                  const unitText = itemObj?.unit ? ` ${itemObj.unit}` : '';
+                  return (
+                    <option key={b.id} value={b.id} disabled={stateInfo.disabled}>
+                      {b.batchCode} — {itemObj?.name || 'صنف غير معروف'} (مستلم: {formatNumber(b.receivedQty)} · مصنّع: {formatNumber(b.manufacturedQty)} · معبأ: {formatNumber(b.packagedQty)}{unitText})
+                      {stateInfo.note ? ` [${stateInfo.note}]` : ''}
+                    </option>
+                  );
+                })}
+              </select>
+
+              {chainCheck.itemMismatch && (
+                <div className="mt-2 flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/35 dark:text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    تنبيه: سيتم تغيير صنف هذه الحركة من <strong>{sourceItemName || 'غير محدد'}</strong> إلى{' '}
+                    <strong>{targetItemName || 'غير محدد'}</strong> ليتوافق مع الباتش الهدف.
+                  </span>
+                </div>
+              )}
+
+              {sourceBatch && chainCheck.sourceAfter && (
+                <div className="mt-2.5 rounded-md border border-slate-200 bg-white px-2.5 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-900">
+                  <div className="mb-1 flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                    {chainCheck.blockingError ? (
+                      <AlertTriangle className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span>فحص تسلسل المراحل بعد الحفظ</span>
+                  </div>
+                  <div className="space-y-1 text-slate-600 dark:text-slate-300">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                        {chainCheck.isMoving ? `المصدر (${sourceBatch.batchCode}):` : `${sourceBatch.batchCode}:`}
+                      </span>
+                      <span className="font-mono">
+                        مستلم {formatNumber(chainCheck.sourceAfter.rec)} · مصنّع {formatNumber(chainCheck.sourceAfter.mfg)} · معبأ {formatNumber(chainCheck.sourceAfter.pkg)} {chainCheck.sourceAfter.unit}
+                      </span>
+                    </div>
+                    {chainCheck.isMoving && selectedTargetBatch && chainCheck.targetAfter && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-1 dark:border-slate-800">
+                        <span className="font-mono font-semibold text-[#0F766E] dark:text-teal-400">
+                          الهدف ({selectedTargetBatch.batchCode}):
+                        </span>
+                        <span className="font-mono">
+                          مستلم {formatNumber(chainCheck.targetAfter.rec)} · مصنّع {formatNumber(chainCheck.targetAfter.mfg)} · معبأ {formatNumber(chainCheck.targetAfter.pkg)} {chainCheck.targetAfter.unit}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -375,15 +681,17 @@ export const EditMovementModal: React.FC<EditMovementModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={submitting}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 text-xs font-semibold text-white hover:bg-[#115E59] disabled:opacity-60"
+              disabled={submitting || Boolean(chainCheck.blockingError)}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#0F766E] px-4 text-xs font-semibold text-white hover:bg-[#115E59] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Check className="h-4 w-4" />
               <span>
                 {submitting
                   ? 'جاري الحفظ...'
                   : canEditFields
-                  ? 'حفظ التعديل وإعادة الحساب'
+                  ? chainCheck.isMoving
+                    ? 'نقل الباتش وحفظ التعديل'
+                    : 'حفظ التعديل وإعادة الحساب'
                   : 'حفظ تاريخ العملية'}
               </span>
             </button>

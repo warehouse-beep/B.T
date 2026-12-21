@@ -68,6 +68,7 @@ interface BatchDetailDrawerProps {
   item?: ItemCatalog;
   movements: StageMovement[];
   allBatches: BatchRecord[];
+  allItems?: ItemCatalog[];
   canHold: boolean;
   canRoute: boolean;
   canEditMaxLimit?: boolean;
@@ -98,6 +99,7 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
   item,
   movements,
   allBatches,
+  allItems,
   canHold,
   canRoute,
   canEditMaxLimit = false,
@@ -1055,6 +1057,9 @@ export const BatchDetailDrawer: React.FC<BatchDetailDrawerProps> = ({
       {canOpenEditModal && onEditMovement && (
         <EditMovementModal
           movement={editingMovement}
+          batches={allBatches}
+          items={allItems && allItems.length > 0 ? allItems : item ? [item] : []}
+          movements={movements}
           locations={uniqueLocations}
           grades={uniqueGrades}
           itemNatures={uniqueNatures}
